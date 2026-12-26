@@ -74,7 +74,12 @@ struct PhoneToolsView: View {
                     Text("Allow Media & Apple Music access in iPhone Settings to use playback controls.")
                         .foregroundStyle(.secondary)
                 }
+            }
+            Section("Audio diagnostics") {
                 LabeledContentRow(title: "iPhone audio output", value: audioRoute)
+                LabeledContentRow(title: "Last drop with bike connected", value: ble.lastVolumeDrop)
+                Text("Includes manual changes. Use Copy Log after parking to review the time, output and last reported speed.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Calls") {
                 Text(calls.summary)
@@ -143,7 +148,7 @@ struct PhoneToolsView: View {
     private func setAlerts(_ enabled: Bool) {
         alertStatus = ""
         guard enabled else { alerts = false; return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, error in
             DispatchQueue.main.async {
                 alerts = granted
                 if !granted { alertStatus = error?.localizedDescription ?? "Allow notifications in iPhone Settings." }

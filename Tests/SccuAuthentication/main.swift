@@ -58,3 +58,12 @@ invalidRideFrame[invalidRideFrame.count - 1] ^= 1
 precondition(!stream.ingest(invalidRideFrame, into: &reading))
 precondition(reading.speed == nil)
 print("Ride telemetry, fragmentation, checksum, and unit checks passed.")
+
+for speed: UInt8 in [99, 100, 101, 110, 100, 99] {
+    measurements[2] = speed
+    var simulatedStream = RideTelemetryStream()
+    let frame = uartFrame([1, 0, 1, 20] + measurements)
+    precondition(simulatedStream.ingest(Data(frame), into: &reading))
+    precondition(reading.speed == Int(speed))
+}
+print("Speed boundary telemetry checks passed.")

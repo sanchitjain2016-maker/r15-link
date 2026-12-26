@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import CoreBluetooth
 import Combine
 import UserNotifications
@@ -95,8 +96,23 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         "YCCU_" + normalizedCCU
     }
 
+    @Published private(set) var lastVolumeDrop = "None observed this session"
+    private var volumeObserver: NSKeyValueObservation?
+
     override init() {
         super.init()
+        // Passive observation only. Do not activate an audio session.
+        volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
+            guard let old = change.oldValue, let new = change.newValue, new < old else { return }
+            DispatchQueue.main.async {
+                guard let self = self, self.connected else { return }
+                let speed = self.telemetry.speed.map { "\($0) km/h" } ?? "speed unavailable"
+                let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", ")
+                let detail = "\(Int((old * 100).rounded()))% to \(Int((new * 100).rounded()))% at \(speed)"
+                self.lastVolumeDrop = detail
+                self.add("ev", "Output volume decreased: \(detail), output: \(route)")
+            }
+        }
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
