@@ -6,26 +6,39 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.8"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.9"
+    CURRENT_PROJECT_VERSION: "8"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     PRODUCT_BUNDLE_IDENTIFIER: com.sanchit.r15link
     GENERATE_INFOPLIST_FILE: NO
     DEVELOPMENT_TEAM: ""
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGNING_ALLOWED: NO
+packages:
+  SpotifyiOS:
+    url: https://github.com/spotify/ios-sdk.git
+    revision: 5bd49e227145dee4871b1667bf81a2b896590176
 targets:
   R15Link:
     type: application
     platform: iOS
+    dependencies:
+      - package: SpotifyiOS
+    settings:
+      base:
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
     sources:
       - App
     info:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: R15 Link
-        CFBundleShortVersionString: "0.8"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "0.9"
+        CFBundleVersion: "8"
+        LSApplicationQueriesSchemes: [spotify]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.sanchit.r15link.spotify
+            CFBundleURLSchemes: [r15link]
         UILaunchScreen: {}
         UIBackgroundModes:
           - bluetooth-central

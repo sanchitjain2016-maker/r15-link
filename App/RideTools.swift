@@ -44,6 +44,7 @@ struct PhoneToolsView: View {
 
     var body: some View {
         Form {
+            SpotifySection()
             Section("Apple Music") {
                 if musicAccess == .authorized {
                     Text(track)
