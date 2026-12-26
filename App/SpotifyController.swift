@@ -106,7 +106,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTAppRemoteDelegate,
 struct SpotifySection: View {
     @EnvironmentObject private var spotify: SpotifyController
     @Environment(\.scenePhase) private var phase
-    @AppStorage("spotifyClientID") private var clientID = ""
+    private let clientID = "81230acf653641bb8f94d9e98b86a435"
     @State private var term = ""
     private var query: String { term.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -126,20 +126,8 @@ struct SpotifySection: View {
                 Button("Disconnect Spotify") { spotify.disconnect() }
             } else {
                 Button("Connect Spotify") { spotify.authorize(clientID) }
-                    .disabled(clientID.range(of: "^[a-fA-F0-9]{32}$", options: .regularExpression) == nil)
-                DisclosureGroup("Set up playback controls") {
-                    Link("Spotify Developer Dashboard", destination: URL(string: "https://developer.spotify.com/dashboard")!)
-                    Text("Register an iOS app with this redirect URI. Tap to copy.").font(.footnote)
-                    Button(SpotifyController.callback.absoluteString) {
-                        UIPasteboard.general.string = SpotifyController.callback.absoluteString
-                    }
-                    Text("iOS bundle ID").font(.caption)
-                    Text(Bundle.main.bundleIdentifier ?? "").textSelection(.enabled)
-                    TextField("Client ID only", text: $clientID)
-                        .textInputAutocapitalization(.never).disableAutocorrection(true)
-                        .onChange(of: clientID) { _ in spotify.disconnect() }
-                    Text("Never enter a client secret. Connecting can resume playback.").font(.footnote)
-                }
+                Text("Approve access in the Spotify app. Connecting may resume playback.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if !spotify.message.isEmpty { Text(spotify.message).font(.footnote) }
             TextField("Song, artist or playlist", text: $term).submitLabel(.search).onSubmit(openSpotify)
