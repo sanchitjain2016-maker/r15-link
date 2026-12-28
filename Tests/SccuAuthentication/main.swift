@@ -67,3 +67,14 @@ for speed: UInt8 in [99, 100, 101, 110, 100, 99] {
     precondition(reading.speed == Int(speed))
 }
 print("Speed boundary telemetry checks passed.")
+
+var recovery = ConnectionRecovery()
+for flags in 0..<15 {
+    precondition(!recovery.permitRetry(automatic: flags & 1 != 0, requested: flags & 2 != 0,
+                                       powered: flags & 4 != 0, saved: flags & 8 != 0))
+}
+precondition(recovery.permitRetry(automatic: true, requested: true, powered: true, saved: true))
+precondition(!recovery.permitRetry(automatic: true, requested: true, powered: true, saved: true))
+recovery.reset()
+precondition(recovery.permitRetry(automatic: true, requested: true, powered: true, saved: true))
+print("Saved bike retry limit, reset and opt-out checks passed.")

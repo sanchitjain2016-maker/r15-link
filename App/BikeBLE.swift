@@ -78,6 +78,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var writeInFlight = false
     private var retryRegistrationAfterWrite = false
     private var waitingForBike = false
+    private var recovery = ConnectionRecovery()
+    private var authRXStart = 0
     private var encryptionRecovery = EncryptionRecovery.none
     private var linkReadyAt: Date?
     private var linkOpenedAt: Date?
@@ -152,6 +154,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard bike == nil, !central.isScanning else { return }
         retry?.cancel()
         wantsConnection = true
+        recovery.reset()
         attempts = 0
         lastFailure = nil
         encryptionRecovery = .none
@@ -196,6 +199,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     func connectTo(_ p: CBPeripheral) {
         guard central.state == .poweredOn, bike == nil else { return }
         wantsConnection = true
+        recovery.reset()
         lastFailure = nil
         encryptionRecovery = .none
         attempts = 0
@@ -295,6 +299,27 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
     }
 
+    private func interruptedSetup(_ reason: String) {
+        guard let p = bike else { return }
+        let retryOnce = recovery.permitRetry(automatic: autoReconnect, requested: wantsConnection,
+                                              powered: central.state == .poweredOn, saved: p.identifier == savedBikeID)
+        // Drop stale write acknowledgements and parser state before a new connection.
+        fail(reason, retryable: false)
+        guard retryOnce else {
+            status = reason + " — tap Connect to retry"
+            return
+        }
+        status = "Retrying saved bike once"
+        add("ev", status)
+        let task = DispatchWorkItem { [weak self] in
+            guard let self = self, self.bike == nil, self.wantsConnection, self.autoReconnect,
+                  self.central.state == .poweredOn, !self.central.isScanning else { return }
+            self.waitForBike(p)
+        }
+        retry = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: task)
+    }
+
     private func fail(_ reason: String, retryable: Bool = true) {
         guard bike != nil else { return }
         deadline?.cancel()
@@ -348,7 +373,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         return out
     }
     func sendAuth() {
-        guard !waitingForAuth, !connected else { return }
+        guard !waitingForAuth, !connected, !retryRegistrationAfterWrite else { return }
         beginAuthentication(register: !UserDefaults.standard.bool(forKey: registrationKey))
     }
 
@@ -377,11 +402,14 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         status = register ? "registering phone with Yamaha SCCU" : "resuming Yamaha SCCU session"
         add("ev", status)
         pendingWrite = frame
-        setDeadline(seconds: 8) { manager in
+        authRXStart = rxCount
+        setDeadline(seconds: 15) { manager in
+            guard manager.waitingForAuth else { return }
+            manager.add("ev", "Bike notifications during authentication: \(manager.rxCount - manager.authRXStart)")
             let reason = manager.pendingWrite.isEmpty && !manager.writeInFlight
                 ? "no Yamaha SCCU authentication reply"
                 : "Yamaha SCCU Bluetooth write timed out"
-            manager.finishAuthentication(accepted: false, reason: reason)
+            manager.interruptedSetup(reason)
         }
         sendNextChunk(to: p, on: c)
     }
@@ -394,6 +422,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         status = reason
         add(accepted ? "ev" : "er", reason)
         if accepted {
+            recovery.reset()
+            attempts = 0
             UserDefaults.standard.set(true, forKey: registrationKey)
             activeRide = ActiveRide()
             postConnectionAlert(connected: true)
@@ -564,8 +594,13 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func subscribe(_ p: CBPeripheral, to notify: CBCharacteristic) {
+        if notify.isNotifying {
+            notificationsReady(p)
+            return
+        }
+        status = "Waiting for Bluetooth pairing — tap Pair if prompted"
         p.setNotifyValue(true, for: notify)
-        setDeadline(seconds: 10) { $0.fail("bike notification subscription timed out", retryable: false) }
+        setDeadline(seconds: 45) { $0.interruptedSetup("Bluetooth pairing or notification setup timed out") }
     }
 
     private func recoverEncryption(_ p: CBPeripheral, on ch: CBCharacteristic, error: Error) -> Bool {
@@ -606,7 +641,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             fail("bike notification subscription failed" + connectionError(error), retryable: false)
             return
         }
-        guard linkReadyAt == nil else { return }
+        notificationsReady(p)
+    }
+
+    private func notificationsReady(_ p: CBPeripheral) {
+        guard bike === p, linkReadyAt == nil else { return }
         deadline?.cancel()
         encryptionRecovery = .none
         linkReadyAt = Date()
@@ -631,9 +670,16 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             let retryRegistration = !accepted && !registeringPhone
             finishAuthentication(accepted: accepted,
                                  reason: accepted ? "Yamaha SCCU authenticated" : "Yamaha SCCU rejected authentication")
+            if !accepted && !retryRegistration {
+                fail("Yamaha rejected registration — check bike ID and passkey", retryable: false)
+                return
+            }
             if retryRegistration {
                 UserDefaults.standard.removeObject(forKey: registrationKey)
-                if writeInFlight { retryRegistrationAfterWrite = true }
+                if writeInFlight {
+                    retryRegistrationAfterWrite = true
+                    setDeadline(seconds: 10) { $0.interruptedSetup("Bluetooth write acknowledgement timed out") }
+                }
                 else { beginAuthentication(register: true) }
             }
         }
@@ -652,7 +698,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if let error = error {
             pendingWrite.removeAll()
             let reason = "Yamaha UART write failed" + connectionError(error)
-            if waitingForAuth { finishAuthentication(accepted: false, reason: reason) }
+            if waitingForAuth || retryRegistration { interruptedSetup(reason) }
             else { add("er", reason) }
             return
         }
