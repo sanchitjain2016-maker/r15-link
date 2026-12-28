@@ -42,6 +42,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                     status = "automatic reconnect off"
                 } else if encryptionRecovery == .reconnecting, bike == nil {
                     deadline?.cancel()
+                    encryptionRecovery = .none
                     status = "automatic reconnect off"
                 } else if let failure = lastFailure, bike == nil, !central.isScanning {
                     status = failure
@@ -81,6 +82,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var recovery = ConnectionRecovery()
     private var authRXStart = 0
     private var encryptionRecovery = EncryptionRecovery.none
+    private var pairingWindow = PairingWindow()
     private var linkReadyAt: Date?
     private var linkOpenedAt: Date?
     private var wantsConnection = false
@@ -147,6 +149,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             add("er", status)
             return
         }
+        if encryptionRecovery == .reconnecting && bike == nil && autoReconnect && wantsConnection {
+            add("ev", "Saved bike retry already scheduled")
+            return
+        }
         if waitingForBike {
             add("ev", "reconnect already pending for the saved bike")
             return
@@ -188,6 +194,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func stop() {
+        encryptionRecovery = .none
         wantsConnection = false
         retry?.cancel()
         deadline?.cancel()
@@ -250,6 +257,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     private func discover(_ p: CBPeripheral) {
         waitingForBike = false
+        pairingWindow = PairingWindow()
         linkOpenedAt = Date()
         if p.name?.uppercased() == expectedName {
             UserDefaults.standard.set(p.identifier.uuidString, forKey: savedBikeKey)
@@ -323,6 +331,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private func fail(_ reason: String, retryable: Bool = true) {
         guard bike != nil else { return }
         deadline?.cancel()
+        encryptionRecovery = .none
         clearLink()
         lastFailure = reason
         status = reason
@@ -490,6 +499,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         } else if c.state != .unknown {
             retry?.cancel()
             deadline?.cancel()
+            encryptionRecovery = .none
             clearLink()
         }
     }
@@ -609,16 +619,18 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
               failure.code == CBATTError.Code.insufficientEncryption.rawValue ||
               failure.code == CBATTError.Code.insufficientAuthentication.rawValue else { return false }
         add("er", "bike rejected the protected notification subscription" + connectionError(error))
-        switch encryptionRecovery {
-        case .none:
+        let authentication = failure.code == CBATTError.Code.insufficientAuthentication.rawValue
+        if encryptionRecovery != .reconnecting,
+           let delay = pairingWindow.nextDelay(now: ProcessInfo.processInfo.systemUptime) {
             encryptionRecovery = .retryingSubscription
-            status = "retrying encrypted Bluetooth subscription"
-            add("ev", status)
-            setDeadline(seconds: 1.5) { manager in
-                guard manager.bike === p, manager.txChar === ch else { return }
+            status = "Bluetooth pairing pending — tap Pair if prompted"
+            add("ev", "Keeping Bluetooth connected. Checking protected notifications again in \(Int(delay.rounded()))s")
+            setDeadline(seconds: delay) { manager in
+                guard manager.bike === p, manager.txChar === ch, manager.linkReadyAt == nil,
+                      manager.wantsConnection, p.state == .connected else { return }
                 manager.subscribe(p, to: ch)
             }
-        case .retryingSubscription where autoReconnect && wantsConnection && p.identifier == savedBikeID:
+        } else if encryptionRecovery != .reconnecting && autoReconnect && wantsConnection && p.identifier == savedBikeID {
             encryptionRecovery = .reconnecting
             clearLink()
             status = "reconnecting once with the saved pairing"
@@ -626,10 +638,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             setDeadline(seconds: 2) { manager in
                 guard manager.central.state == .poweredOn, manager.wantsConnection,
                       manager.autoReconnect, manager.bike == nil else { return }
-                manager.beginConnection(p)
+                manager.waitForBike(p)
             }
-        default:
-            fail("Bike rejected Bluetooth encryption with the saved pairing", retryable: false)
+        } else {
+            let reason = authentication ? "Bluetooth pairing rejected (5)" : "Bluetooth encryption required (15)"
+            fail(reason + " — check the saved YCCU pairing", retryable: false)
+            encryptionRecovery = .none
         }
         return true
     }
@@ -637,7 +651,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
         guard bike === p, txChar === ch else { return }
         guard error == nil, ch.isNotifying else {
-            if let error = error, recoverEncryption(p, on: ch, error: error) { return }
+            if linkReadyAt == nil, let error = error, recoverEncryption(p, on: ch, error: error) { return }
             fail("bike notification subscription failed" + connectionError(error), retryable: false)
             return
         }

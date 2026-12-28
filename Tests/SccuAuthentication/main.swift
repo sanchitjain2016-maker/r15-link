@@ -78,3 +78,14 @@ precondition(!recovery.permitRetry(automatic: true, requested: true, powered: tr
 recovery.reset()
 precondition(recovery.permitRetry(automatic: true, requested: true, powered: true, saved: true))
 print("Saved bike retry limit, reset and opt-out checks passed.")
+
+var window = PairingWindow()
+for (time, expected) in [(0, 5), (5, 10), (15, 15), (30, 15)] {
+    precondition(window.nextDelay(now: Double(time)) == Double(expected))
+}
+precondition(window.nextDelay(now: 45) == nil)
+var slow = PairingWindow()
+precondition(slow.nextDelay(now: 100) == 5)
+precondition(slow.nextDelay(now: 124) == 6)
+precondition(slow.nextDelay(now: 150) == nil)
+print("Immediate rejection, delayed callbacks and pairing window exhaustion passed.")
