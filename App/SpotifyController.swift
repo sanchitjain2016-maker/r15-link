@@ -1,7 +1,8 @@
 import SwiftUI
 import SpotifyiOS
+import Security
 
-final class SpotifyController: NSObject, ObservableObject, SPTAppRemoteDelegate, SPTAppRemotePlayerStateDelegate {
+final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDelegate, SPTAppRemoteDelegate, SPTAppRemotePlayerStateDelegate {
     static let callback = URL(string: "r15link://spotify-login-callback")!
     @Published var connected = false
     @Published var paused = true
@@ -13,75 +14,151 @@ final class SpotifyController: NSObject, ObservableObject, SPTAppRemoteDelegate,
     var report: ((String) -> Void)?
     private var lastUpdate: Date = .distantPast
     private var remote: SPTAppRemote?
-    private var awaitingCallback = false
+    @Published private(set) var linked = false
+    private var manager: SPTSessionManager?
+    private var busy = false
     private var visible = false
+    private var retry: Timer?
+    private var delay: TimeInterval = 3
+    private var config: SPTConfiguration {
+        SPTConfiguration(clientID: "81230acf653641bb8f94d9e98b86a435", redirectURL: Self.callback)
+    }
+    private let key: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.sanchit.r15link.spotify",
+        kSecAttrAccount as String: "session"
+    ]
 
-    func authorize(_ id: String) {
-        disconnect()
-        let config = SPTConfiguration(clientID: id, redirectURL: Self.callback)
-        let session = SPTAppRemote(configuration: config, logLevel: .none)
-        remote = session
-        session.delegate = self
-        awaitingCallback = true
-        message = "Approve access in Spotify. If you canceled, tap Connect again."
-        session.authorizeAndPlayURI("") { [weak self] success in
-            guard self?.remote === session else { return }
-            if !success {
-                self?.awaitingCallback = false
-                self?.message = "Install Spotify and sign in first."
-            }
+    private func save(_ session: SPTSession) -> Bool {
+        guard let data = try? NSKeyedArchiver.archivedData(withRootObject: session, requiringSecureCoding: true) else { return false }
+        let attrs: [String: Any] = [kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let status = SecItemUpdate(key as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            return SecItemAdd(key.merging(attrs) { _, new in new } as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
+    }
+
+    private func restore() {
+        guard manager == nil, UserDefaults.standard.bool(forKey: "spotifyLinked") else { return }
+        var query = key
+        query[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data,
+              let session = try? NSKeyedUnarchiver.unarchivedObject(ofClass: SPTSession.self, from: data) else {
+            message = "Could not restore Spotify. Unlock your phone or connect again."
+            return
+        }
+        manager = SPTSessionManager(configuration: config, delegate: self)
+        manager?.session = session
+        linked = true
+    }
+
+    func authorize() {
+        retry?.invalidate()
+        stopRemote()
+        let configuration = config
+        configuration.playURI = ""
+        manager = SPTSessionManager(configuration: configuration, delegate: self)
+        busy = true
+        message = "Approve access in Spotify. If canceled, tap Connect again."
+        manager?.initiateSession(with: .appRemoteControl, options: .clientOnly, campaign: nil)
     }
 
     func handle(_ url: URL) {
-        guard awaitingCallback, url.scheme == Self.callback.scheme, url.host == Self.callback.host,
-              let session = remote else { return }
-        awaitingCallback = false
-        guard let token = session.authorizationParameters(from: url)?[SPTAppRemoteAccessTokenKey],
-              !token.isEmpty else {
-            message = "Access was declined. Check the client ID and redirect URI."
-            return
-        }
-        report?("Spotify authorization returned")
-        session.connectionParameters.accessToken = token
-        setVisible(visible)
+        guard busy, url.scheme == Self.callback.scheme, url.host == Self.callback.host else { return }
+        _ = manager?.application(UIApplication.shared, open: url)
+    }
+
+    func sessionManager(manager: SPTSessionManager, didInitiate session: SPTSession) {
+        guard manager === self.manager else { return }
+        busy = false
+        manager.session = session
+        linked = true
+        let stored = save(session)
+        UserDefaults.standard.set(stored, forKey: "spotifyLinked")
+        report?(stored ? "Spotify session saved" : "Spotify session unavailable after restart")
+        reconnect()
+    }
+
+    func sessionManager(manager: SPTSessionManager, didRenew session: SPTSession) {
+        sessionManager(manager: manager, didInitiate: session)
+    }
+
+    func sessionManager(manager: SPTSessionManager, didFailWith error: Error) {
+        guard manager === self.manager else { return }
+        busy = false
+        message = "Spotify authorization unavailable. Check network or reconnect."
+        if manager.session != nil { scheduleRetry() }
+        else { self.manager = nil; restore() }
     }
 
     func setVisible(_ active: Bool) {
         visible = active
-        guard let session = remote else { return }
-        if !active {
-            refreshTimer?.invalidate()
-            connecting = false
-            current = nil
-            session.disconnect()
-            connected = false
-        } else if session.isConnected {
-            appRemoteDidEstablishConnection(session)
-        } else if session.connectionParameters.accessToken != nil && !connecting {
-            connecting = true
-            message = "Connecting to Spotifyâ€¦"
-            session.connect()
-        }
+        if active { reconnect() }
+        else { retry?.invalidate(); stopRemote() }
     }
 
-    func disconnect() {
-        awaitingCallback = false
+    func reconnect() {
+        guard visible else { return }
+        restore()
+        guard !busy, !connecting, let session = manager?.session else { return }
+        retry?.invalidate()
+        if connected { refresh(); return }
+        if session.expirationDate <= Date().addingTimeInterval(30) {
+            busy = true
+            message = "Renewing Spotify access…"
+            manager?.renewSession()
+            return
+        }
+        let client = SPTAppRemote(configuration: config, logLevel: .none)
+        remote = client
+        client.delegate = self
+        client.connectionParameters.accessToken = session.accessToken
+        connecting = true
+        message = "Connecting to Spotify…"
+        client.connect()
+    }
+
+    private func scheduleRetry() {
+        guard visible, linked else { return }
+        retry?.invalidate()
+        retry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.reconnect()
+        }
+        delay = min(delay * 2, 60)
+    }
+
+    private func stopRemote() {
         refreshTimer?.invalidate()
         connecting = false
         current = nil
+        remote?.playerAPI?.delegate = nil
         remote?.delegate = nil
         remote?.disconnect()
         remote = nil
-        message = ""
         connected = false
         track = ""
+    }
+
+    func disconnect() {
+        retry?.invalidate()
+        manager = nil
+        busy = false
+        linked = false
+        UserDefaults.standard.set(false, forKey: "spotifyLinked")
+        SecItemDelete(key as CFDictionary)
+        stopRemote()
+        message = ""
     }
 
     func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
         guard appRemote === remote, visible else { appRemote.disconnect(); return }
         connecting = false
         if connected { refresh(); return }
+        delay = 3
         connected = true
         report?("Spotify remote connected")
         message = ""
@@ -113,23 +190,15 @@ final class SpotifyController: NSObject, ObservableObject, SPTAppRemoteDelegate,
 
     func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) {
         guard appRemote === remote else { return }
-        connecting = false
-        refreshTimer?.invalidate()
-        current = nil
-        report?("Spotify remote disconnected" + (error.map { " (\(($0 as NSError).code))" } ?? ""))
-        connected = false
-        message = "Open Spotify, start a song and reconnect."
+        self.appRemote(appRemote, didDisconnectWithError: error)
     }
 
     func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) {
         guard appRemote === remote else { return }
-        connecting = false
-        refreshTimer?.invalidate()
-        current = nil
-        report?("Spotify remote disconnected" + (error.map { " (\(($0 as NSError).code))" } ?? ""))
-        connected = false
-        track = ""
-        message = error == nil ? "" : "Spotify disconnected. Tap Connect to retry."
+        stopRemote()
+        report?("Spotify remote unavailable. Retrying automatically.")
+        message = "Waiting for Spotify playback on this iPhone. Retrying automatically."
+        scheduleRetry()
     }
 
     func playerStateDidChange(_ state: SPTAppRemotePlayerState) {
@@ -161,7 +230,6 @@ final class SpotifyController: NSObject, ObservableObject, SPTAppRemoteDelegate,
 struct SpotifySection: View {
     @EnvironmentObject private var spotify: SpotifyController
     @EnvironmentObject private var ble: BikeBLE
-    private let clientID = "81230acf653641bb8f94d9e98b86a435"
     @State private var term = ""
     private var query: String { term.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -179,11 +247,14 @@ struct SpotifySection: View {
                     Spacer()
                 }.buttonStyle(.borderless)
                 Button("Refresh playback") { spotify.refresh() }
-                Button("Disconnect Spotify") { spotify.disconnect() }
             } else {
-                Button("Connect Spotify") { spotify.authorize(clientID) }
-                Text("Approve access in the Spotify app. Connecting may resume playback.")
+                Button(spotify.linked ? "Reconnect Spotify manually" : "Connect Spotify") { spotify.authorize() }
+                Text("Approve once for automatic reconnect. Manual connection may resume playback.")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            if spotify.linked {
+                Text("Auto-connect on · Retries while R15 Link is active.").font(.caption)
+                Button("Disconnect Spotify") { spotify.disconnect() }
             }
             Toggle("Send Spotify titles to TFT (beta)", isOn: $ble.syncTFT)
             if ble.syncTFT {

@@ -21,7 +21,7 @@ struct R15LinkApp: App {
                 .onChange(of: ble.connected) { connected in
                     if connected {
                         ble.syncTrack(spotify.current)
-                        spotify.refresh()
+                        spotify.reconnect()
                     }
                 }
                 .onOpenURL { spotify.handle($0) }

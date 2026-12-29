@@ -136,7 +136,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }
             self.add("ev", "Audio route: " + ports.joined(separator: ", "))
         }
-        add("ev", "R15 Link 0.9.3 launched")
+        add("ev", "R15 Link 0.9.4 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
