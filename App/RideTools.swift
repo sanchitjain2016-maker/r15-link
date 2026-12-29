@@ -78,7 +78,7 @@ struct PhoneToolsView: View {
             Section("Audio diagnostics") {
                 LabeledContentRow(title: "iPhone audio output", value: audioRoute)
                 LabeledContentRow(title: "Last drop with bike connected", value: ble.lastVolumeDrop)
-                Text("Includes manual changes. Use Copy Log after parking to review the time, output and last reported speed.")
+                Text("Includes manual changes. Copy Log keeps the latest 300 events on this iPhone across launches. Clear removes them.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Calls") {

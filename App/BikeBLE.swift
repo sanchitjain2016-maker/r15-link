@@ -61,6 +61,19 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var telemetryStream = RideTelemetryStream()
     private var activeRide: ActiveRide?
     private var lastPacketLog = Date.distantPast
+    private var eventHistory: [String] = UserDefaults.standard.stringArray(forKey: "r15.events") ?? []
+    private var routeObserver: NSObjectProtocol?
+    private var scanEnd: DispatchWorkItem?
+    private var queuedTrack: TFTTrack?
+    private var mediaCounter: UInt8 = 0
+    private var writingTrack = false
+    @Published private(set) var mediaStatus = "No title sent"
+    @Published var syncTFT = UserDefaults.standard.bool(forKey: "r15.tft") {
+        didSet {
+            UserDefaults.standard.set(syncTFT, forKey: "r15.tft")
+            if !syncTFT { queuedTrack = nil; mediaStatus = "Sync off" }
+        }
+    }
     private let historyKey = "r15link.rideHistory"
 
     private var central: CBCentralManager!
@@ -117,6 +130,13 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                 self.add("ev", "Output volume decreased: \(detail), output: \(route)")
             }
         }
+        routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
+              object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.connected else { return }
+            let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }
+            self.add("ev", "Audio route: " + ports.joined(separator: ", "))
+        }
+        add("ev", "R15 Link 0.9.3 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
@@ -125,22 +145,54 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             options: [CBCentralManagerOptionRestoreIdentifierKey: "r15link.central"])
     }
 
+    private let clock = ISO8601DateFormatter()
     func add(_ kind: String, _ text: String) {
         DispatchQueue.main.async {
-            self.log.append(LogLine(kind: kind, text: text))
-            if self.log.count > 800 { self.log.removeFirst(self.log.count - 800) }
+            let line = LogLine(kind: kind, text: text)
+            self.log.append(line)
+            if self.log.count > 300 { self.log.removeFirst(self.log.count - 300) }
+            if kind == "ev" || kind == "er" {
+                self.eventHistory.append("\(self.clock.string(from: line.t)) \(kind.uppercased()) \(text)")
+                if self.eventHistory.count > 300 { self.eventHistory.removeFirst(self.eventHistory.count - 300) }
+                UserDefaults.standard.set(self.eventHistory, forKey: "r15.events")
+            }
         }
     }
-    func clearLog() { DispatchQueue.main.async { self.log.removeAll() } }
+
+    func clearLog() {
+        log.removeAll()
+        eventHistory.removeAll()
+        UserDefaults.standard.removeObject(forKey: "r15.events")
+    }
 
     var diagnosticLog: String {
-        let clock = ISO8601DateFormatter()
-        return log.map { line in
-            let detail = ["tx", "rx"].contains(line.kind)
-                ? "[packet contents omitted]"
-                : line.text
-            return "\(clock.string(from: line.t)) \(line.kind.uppercased()) \(detail)"
-        }.joined(separator: "\n")
+        (eventHistory + ["Session packets received: \(rxCount)"]).joined(separator: "\n")
+    }
+
+    private func requestConnection(_ p: CBPeripheral) {
+        if #available(iOS 17.0, *), autoReconnect, wantsConnection {
+            central.connect(p, options: [CBConnectPeripheralOptionEnableAutoReconnect: true])
+        } else {
+            central.connect(p, options: nil)
+        }
+    }
+
+    func checkSavedBike() {
+        guard waitingForBike, wantsConnection, let p = bike, central.state == .poweredOn else { return }
+        if p.state == .connected { discover(p); return }
+        if p.state == .disconnected { requestConnection(p) }
+        guard !central.isScanning else { return }
+        status = "Looking for the saved bike nearby"
+        add("ev", "Checking for fresh bike advertisements while reconnect remains pending")
+        central.scanForPeripherals(withServices: nil, options: nil)
+        let end = DispatchWorkItem { [weak self] in
+            guard let self = self, self.waitingForBike else { return }
+            self.central.stopScan()
+            self.status = "Waiting for bike ignition"
+            self.add("ev", "Nearby check ended. Saved connection still pending")
+        }
+        scanEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: end)
     }
 
     func start() {
@@ -154,7 +206,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             return
         }
         if waitingForBike {
-            add("ev", "reconnect already pending for the saved bike")
+            checkSavedBike()
             return
         }
         guard bike == nil, !central.isScanning else { return }
@@ -204,6 +256,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func connectTo(_ p: CBPeripheral) {
+        if waitingForBike && p.identifier != bike?.identifier && found.contains(where: { $0.id == p.identifier && $0.name.uppercased() == expectedName }) {
+            clearLink()
+        }
         guard central.state == .poweredOn, bike == nil else { return }
         wantsConnection = true
         recovery.reset()
@@ -227,6 +282,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         bike = p
         p.delegate = self
         waitingForBike = true
+        found.removeAll()
         status = "waiting for bike ignition"
         add("ev", "iOS reconnect pending for the saved bike")
         switch p.state {
@@ -235,7 +291,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         case .connecting:
             break
         default:
-            central.connect(p, options: nil)
+            requestConnection(p)
         }
     }
 
@@ -250,12 +306,14 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if p.state == .connected {
             discover(p)
         } else {
-            central.connect(p, options: nil)
+            requestConnection(p)
             setDeadline(seconds: 12) { $0.fail("Bluetooth connection timed out") }
         }
     }
 
     private func discover(_ p: CBPeripheral) {
+        scanEnd?.cancel()
+        central.stopScan()
         waitingForBike = false
         pairingWindow = PairingWindow()
         linkOpenedAt = Date()
@@ -278,7 +336,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: task)
     }
 
-    private func clearLink() {
+    private func clearLink(keepPending: Bool = false) {
+        scanEnd?.cancel()
+        if central.isScanning { central.stopScan() }
+        queuedTrack = nil
+        writingTrack = false
+        mediaStatus = "Bike disconnected"
         let current = bike
         if let summary = activeRide?.summary() {
             rideHistory.insert(summary, at: 0)
@@ -302,7 +365,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         linkReadyAt = nil
         linkOpenedAt = nil
         connected = false
-        if let current = current, current.state != .disconnected {
+        if !keepPending, let current = current, current.state != .disconnected {
             central.cancelPeripheralConnection(current)
         }
     }
@@ -449,6 +512,23 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         ) { _ in }
     }
 
+    func syncTrack(_ track: TFTTrack?) {
+        queuedTrack = syncTFT && connected ? track : nil
+        flushTrack()
+    }
+
+    private func flushTrack() {
+        guard syncTFT, connected, let track = queuedTrack, let p = bike,
+              p.identifier == savedBikeID, p.state == .connected, let c = rxChar,
+              !waitingForAuth, !writeInFlight, pendingWrite.isEmpty else { return }
+        queuedTrack = nil
+        pendingWrite = track.frame(counter: mediaCounter)
+        mediaCounter &+= 1
+        writingTrack = true
+        mediaStatus = "Sending track…"
+        sendNextChunk(to: p, on: c)
+    }
+
     func sendRaw(_ s: String) {
         guard let p = bike, let c = rxChar, connected, !waitingForAuth,
               pendingWrite.isEmpty, !writeInFlight else { return }
@@ -469,6 +549,14 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             writeInFlight = type == .withResponse
             p.writeValue(chunk, for: c, type: type)
             add("tx", "Yamaha UART write (\(count) bytes)")
+        }
+        if !writeInFlight, pendingWrite.isEmpty, connected {
+            if writingTrack {
+                writingTrack = false
+                mediaStatus = "Sent via Bluetooth · check TFT"
+                add("ev", "TFT track fields sent. Display unconfirmed")
+            }
+            flushTrack()
         }
     }
 
@@ -507,6 +595,23 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                         advertisementData: [String : Any], rssi: NSNumber) {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = advName ?? p.name ?? ""
+        if c.isScanning, waitingForBike, let saved = bike {
+            guard p.identifier == saved.identifier || name.uppercased() == expectedName else { return }
+            guard (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue != false else { return }
+            scanEnd?.cancel()
+            c.stopScan()
+            if p.identifier == saved.identifier {
+                add("ev", "Saved bike advertising nearby")
+                if p.state == .connected { discover(p) }
+                else if p.state == .disconnected { requestConnection(p) }
+                else { status = "Bike nearby — iOS connecting" }
+            } else {
+                add("ev", "Bike name found with a changed Bluetooth identifier. Select it to confirm.")
+                found = [Found(id: p.identifier, name: name, rssi: rssi.intValue, peripheral: p)]
+                status = "Select your bike below to reconnect"
+            }
+            return
+        }
         guard c.isScanning, bike == nil else { return }
         // update the discovered list (dedup by identifier)
         if let idx = found.firstIndex(where: { $0.id == p.identifier }) {
@@ -538,6 +643,29 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard bike === p else { return }
         notificationSharing = p.ancsAuthorized
     }
+    @available(iOS 17.0, *)
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral,
+                        timestamp: CFAbsoluteTime, isReconnecting: Bool, error: Error?) {
+        guard bike === p else { return }
+        if isReconnecting, autoReconnect, wantsConnection, !pairingWasRemoved(error),
+           p.identifier == savedBikeID, c.state == .poweredOn {
+            deadline?.cancel()
+            retry?.cancel()
+            add("ev", "iOS retained auto-reconnect after disconnect" + connectionError(error))
+            clearLink(keepPending: true)
+            bike = p
+            p.delegate = self
+            waitingForBike = true
+            found.removeAll()
+            status = "Waiting for bike ignition"
+            attempts = 0
+            encryptionRecovery = .none
+            return
+        }
+        if isReconnecting { c.cancelPeripheralConnection(p) }
+        centralManager(c, didDisconnectPeripheral: p, error: error)
+    }
+
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard bike === p else { return }
         if pairingWasRemoved(error) {
@@ -675,10 +803,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard let d = ch.value, !d.isEmpty else { return }
         rxCount += 1
         if d.count >= 2 { lastOpcode = String(format: "0x%02X%02X", d[0], d[1]) }
-        if Date().timeIntervalSince(lastPacketLog) >= 0.5 || waitingForAuth {
+        if Date().timeIntervalSince(lastPacketLog) >= 30 || waitingForAuth {
             lastPacketLog = Date()
-            let hex = d.map { String(format: "%02x", $0) }.joined(separator: " ")
-            add("rx", "(\(d.count)B) \(hex)")
+            add("rx", "Bike data received · \(rxCount) packets")
         }
         if waitingForAuth, let accepted = replyParser.accept(d) {
             let retryRegistration = !accepted && !registeringPhone
@@ -711,6 +838,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         retryRegistrationAfterWrite = false
         if let error = error {
             pendingWrite.removeAll()
+            if writingTrack { writingTrack = false; mediaStatus = "Transfer failed — retry" }
             let reason = "Yamaha UART write failed" + connectionError(error)
             if waitingForAuth || retryRegistration { interruptedSetup(reason) }
             else { add("er", reason) }

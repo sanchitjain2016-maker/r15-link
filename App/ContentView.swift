@@ -129,6 +129,10 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
             }
             Divider()
+            if !ble.connected {
+                Button("Rescan without forgetting pairing") { ble.stop(); ble.start() }
+                    .font(.subheadline)
+            }
             Toggle("Auto-reconnect", isOn: $ble.autoReconnect)
                 .font(.subheadline.weight(.semibold))
         }

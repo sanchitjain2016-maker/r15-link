@@ -4,9 +4,26 @@ import SwiftUI
 struct R15LinkApp: App {
     @StateObject private var ble = BikeBLE()
     @StateObject private var spotify = SpotifyController()
+    @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             ContentView().environmentObject(ble).environmentObject(spotify)
+                .onAppear {
+                    spotify.report = { [weak bike = ble] event in bike?.add("ev", event) }
+                    spotify.setVisible(phase == .active)
+                }
+                .onChange(of: phase) { next in
+                    spotify.setVisible(next == .active)
+                    if next == .active { ble.checkSavedBike() }
+                }
+                .onChange(of: spotify.current) { ble.syncTrack($0) }
+                .onChange(of: ble.syncTFT) { _ in ble.syncTrack(spotify.current) }
+                .onChange(of: ble.connected) { connected in
+                    if connected {
+                        ble.syncTrack(spotify.current)
+                        spotify.refresh()
+                    }
+                }
                 .onOpenURL { spotify.handle($0) }
         }
     }

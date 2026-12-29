@@ -26,3 +26,30 @@ struct PairingWindow {
         return offsets[index] - elapsed
     }
 }
+
+import Foundation
+
+struct TFTTrack: Equatable {
+    let artist: String
+    let album: String
+    let title: String
+
+    // Only the three display strings. Exclude clock, phone flags and trip controls.
+    func frame(counter: UInt8) -> Data {
+        var bytes: [UInt8] = [0x62, 3]
+        for (i, value) in [artist, album, title].enumerated() {
+            bytes += [0x05, 0x9A + UInt8(i), 30]
+            var field: [UInt8] = []
+            for character in value {
+                guard !character.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { continue }
+                let units = String(character).utf16
+                guard field.count + 2 * units.count <= 28 else { break }
+                for u in units { field += [UInt8(u >> 8), UInt8(truncatingIfNeeded: u)] }
+            }
+            bytes += field + Array(repeating: 0, count: 30 - field.count)
+        }
+        bytes.append(counter)
+        bytes.append(0 &- bytes.reduce(0, &+))
+        return Data(bytes)
+    }
+}
