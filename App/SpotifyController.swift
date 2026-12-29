@@ -109,7 +109,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         if connected { refresh(); return }
         if session.expirationDate <= Date().addingTimeInterval(30) {
             busy = true
-            message = "Renewing Spotify access…"
+            message = "Renewing Spotify access..."
             manager?.renewSession()
             return
         }
@@ -118,7 +118,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         client.delegate = self
         client.connectionParameters.accessToken = session.accessToken
         connecting = true
-        message = "Connecting to Spotify…"
+        message = "Connecting to Spotify..."
         client.connect()
     }
 
@@ -253,7 +253,7 @@ struct SpotifySection: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if spotify.linked {
-                Text("Auto-connect on · Retries while R15 Link is active.").font(.caption)
+                Text("Auto-connect on - Retries while R15 Link is active.").font(.caption)
                 Button("Disconnect Spotify") { spotify.disconnect() }
             }
             Toggle("Send Spotify titles to TFT (beta)", isOn: $ble.syncTFT)
