@@ -643,7 +643,6 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard bike === p else { return }
         notificationSharing = p.ancsAuthorized
     }
-    @available(iOS 17.0, *)
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral,
                         timestamp: CFAbsoluteTime, isReconnecting: Bool, error: Error?) {
         guard bike === p else { return }
