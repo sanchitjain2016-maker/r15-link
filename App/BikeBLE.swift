@@ -114,6 +114,14 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     @Published private(set) var lastVolumeDrop = "None observed this session"
+    @Published private(set) var bikeVolumeSignal = "No volume field observed"
+    @Published var mapsTest = false {
+        didSet {
+            if connected && mapsTest != oldValue {
+                add("ev", mapsTest ? "Rider marked Google Maps guidance on" : "Rider cleared Maps marker")
+            }
+        }
+    }
     private var volumeObserver: NSKeyValueObservation?
 
     override init() {
@@ -127,7 +135,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                 let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", ")
                 let detail = "\(Int((old * 100).rounded()))% to \(Int((new * 100).rounded()))% at \(speed)"
                 self.lastVolumeDrop = detail
-                self.add("ev", "Output volume decreased: \(detail), output: \(route)")
+                self.add("ev", "Output volume decreased: \(detail), output: \(route), \(self.telemetryStream.audioContext()), Maps marked on: \(self.mapsTest)")
             }
         }
         routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
@@ -136,7 +144,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }
             self.add("ev", "Audio route: " + ports.joined(separator: ", "))
         }
-        add("ev", "R15 Link 0.9.4 launched")
+        add("ev", "R15 Link 0.9.5 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
@@ -352,6 +360,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         activeRide = nil
         telemetry = RideTelemetry()
         telemetryStream = RideTelemetryStream()
+        mapsTest = false
+        bikeVolumeSignal = "No volume field observed"
         notificationSharing = false
         bike = nil
         rxChar = nil
@@ -825,7 +835,22 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
         if connected {
             var sample = telemetry
+            let priorEdges = telemetryStream.volumeDownEdges
+            let priorRecords = telemetryStream.volumeRecords
             let sampledSpeed = telemetryStream.ingest(d, into: &sample)
+            if priorRecords == 0 && telemetryStream.volumeRecords > 0 {
+                bikeVolumeSignal = "Volume field seen, no down signal"
+                add("ev", "Bike volume field 011D observed")
+            }
+            if telemetryStream.volumeDownEdges > priorEdges {
+                let speed = sample.speed.map { "\($0) km/h" } ?? "speed unavailable"
+                bikeVolumeSignal = "Down signal at \(speed), ignored"
+                add("ev", "Bike 011D down signal ignored at \(speed), \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
+            }
+            if sampledSpeed, let before = telemetry.speed, let after = sample.speed,
+               before <= 100, after > 100 {
+                add("ev", "Speed \(before) to \(after) km/h, \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
+            }
             if sample != telemetry { telemetry = sample }
             activeRide?.update(sample, sampledSpeed: sampledSpeed)
         }

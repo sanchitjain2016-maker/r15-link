@@ -78,6 +78,11 @@ struct PhoneToolsView: View {
             Section("Audio diagnostics") {
                 LabeledContentRow(title: "iPhone audio output", value: audioRoute)
                 LabeledContentRow(title: "Last drop with bike connected", value: ble.lastVolumeDrop)
+                LabeledContentRow(title: "Bike volume signal", value: ble.bikeVolumeSignal)
+                Toggle("Mark Google Maps guidance as on", isOn: $ble.mapsTest)
+                    .disabled(!ble.connected)
+                Text("Manual log marker for this connection only. Set while parked. Direct iOS controls are invisible to the bike signal monitor.")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Text("Includes manual changes. Copy Log keeps the latest 300 events on this iPhone across launches. Clear removes them.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

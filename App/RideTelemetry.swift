@@ -50,6 +50,18 @@ struct RideTelemetry: Equatable {
 struct RideTelemetryStream {
     private static let messageTypes: Set<UInt8> = [0x55, 0x5A, 0x6A, 0x6B]
     private var pending: [UInt8] = []
+    // Only inspect the Android volume record. Never forward it to an audio API.
+    private(set) var volumeDownEdges = 0
+    private(set) var volumeRecords = 0
+    private var downHeld = false
+    private(set) var lastDown: TimeInterval?
+    private(set) var lastSpeed: TimeInterval?
+
+    func audioContext(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String {
+        let age = lastDown.map { "\(Int(max(0, now - $0) * 1000)) ms ago" } ?? "none"
+        let speedAge = lastSpeed.map { "\(Int(max(0, now - $0) * 1000)) ms" } ?? "unknown"
+        return "speed age \(speedAge), 011D records \(volumeRecords), last down signal \(age)"
+    }
 
     mutating func ingest(_ data: Data, into telemetry: inout RideTelemetry) -> Bool {
         pending += data
@@ -84,9 +96,21 @@ struct RideTelemetryStream {
                 pending.removeFirst()
                 continue
             }
+            let now = ProcessInfo.processInfo.systemUptime
             for record in records {
+                if pending[0] == 0x6B, record.id == 0x011D, record.end - record.start == 1 {
+                    volumeRecords += 1
+                    let down = pending[record.start] == 6
+                    if down {
+                        lastDown = now
+                        if !downHeld { volumeDownEdges += 1 }
+                    }
+                    downHeld = down
+                    continue
+                }
                 telemetry.apply(identifier: record.id, payload: pending[record.start..<record.end])
                 if record.id == 0x0001, record.end - record.start >= 3 {
+                    lastSpeed = now
                     sampledSpeed = true
                 }
             }

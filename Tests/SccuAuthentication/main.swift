@@ -32,6 +32,32 @@ func uartFrame(_ records: [UInt8]) -> Data {
     bytes.append(0 &- bytes.reduce(0, &+))
     return Data(bytes)
 }
+// A mixed telemetry/music/volume frame must preserve speed and ignore audio actions.
+do {
+    let mixed = uartFrame([5, 0,1,3,0,0,101, 1,0x17,1,6, 1,0x1D,1,6, 0,2,1,0, 0,3,1,0])
+    for cut in 0...mixed.count {
+        var stream = RideTelemetryStream()
+        var sample = RideTelemetry()
+        _ = stream.ingest(mixed.prefix(cut), into: &sample)
+        _ = stream.ingest(mixed.dropFirst(cut), into: &sample)
+        precondition(sample.speed == 101 && stream.volumeDownEdges == 1 && stream.volumeRecords == 1)
+        _ = stream.ingest(mixed, into: &sample)
+        precondition(stream.volumeDownEdges == 1)
+        _ = stream.ingest(uartFrame([1,1,0x1D,1,0]), into: &sample)
+        _ = stream.ingest(mixed, into: &sample)
+        precondition(stream.volumeDownEdges == 2)
+    }
+    var stream = RideTelemetryStream()
+    var sample = RideTelemetry()
+    var bad = mixed
+    bad[bad.count - 1] ^= 1
+    _ = stream.ingest(bad, into: &sample)
+    precondition(stream.volumeRecords == 0)
+    var clean = RideTelemetryStream()
+    _ = clean.ingest(uartFrame([3,1,0x17,1,6,1,0x1D,1,5,1,0x1D,2,6,0]), into: &sample)
+    precondition(clean.volumeDownEdges == 0 && clean.volumeRecords == 1)
+    print("Bike volume isolation, music separation and fragmentation passed.")
+}
 var measurements = [UInt8](repeating: 0, count: 20)
 measurements[0] = 0x0B
 measurements[1] = 0xB8
