@@ -33,8 +33,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     @Published var status: String = "idle"
     @Published var connected = false
-    @Published var autoReconnect = true {
+    @Published var autoReconnect = (UserDefaults.standard.object(forKey: "r15.auto") as? Bool) ?? true {
+
         didSet {
+            UserDefaults.standard.set(autoReconnect, forKey: "r15.auto")
             if !autoReconnect {
                 retry?.cancel()
                 if waitingForBike {
@@ -68,7 +70,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var mediaCounter: UInt8 = 0
     private var writingTrack = false
     @Published private(set) var mediaStatus = "No title sent"
-    @Published var syncTFT = UserDefaults.standard.bool(forKey: "r15.tft") {
+    @Published var syncTFT = (UserDefaults.standard.object(forKey: "r15.tft") as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(syncTFT, forKey: "r15.tft")
             if !syncTFT { queuedTrack = nil; mediaStatus = "Sync off" }
@@ -122,29 +124,49 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             }
         }
     }
+    let journal = SessionJournal()
+    private var monitor: Timer?
+    private var lastOutput: Float?
+    private var lastPulse = Date.distantPast
+    private var watch = LinkWatch()
+    private var pendingStarted: Date?
+    private var restartUsed = false
+    private var nearbyTimeout: DispatchWorkItem?
+    private var pendingGuide: GuidanceFrame?
+    private var writingGuide = false
+    private var guideCounter: UInt8 = 0
+    @Published private(set) var guideStatus = "Ready"
+    @Published private(set) var lastOdo = UserDefaults.standard.object(forKey: "ride.odo") as? Double
+    @Published private(set) var lastBattery = UserDefaults.standard.object(forKey: "ride.battery") as? Double
+    @Published private(set) var lastSeen = UserDefaults.standard.object(forKey: "ride.seen") as? Date
+    @Published private(set) var routeWarning = ""
+    private var routeChanges: [Date] = []
+    private var lastBurst: [Date] = []
     private var volumeObserver: NSKeyValueObservation?
 
     override init() {
         super.init()
         // Passive observation only. Do not activate an audio session.
         volumeObserver = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
-            guard let old = change.oldValue, let new = change.newValue, new < old else { return }
-            DispatchQueue.main.async {
-                guard let self = self, self.connected else { return }
-                let speed = self.telemetry.speed.map { "\($0) km/h" } ?? "speed unavailable"
-                let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ", ")
-                let detail = "\(Int((old * 100).rounded()))% to \(Int((new * 100).rounded()))% at \(speed)"
-                self.lastVolumeDrop = detail
-                self.add("ev", "Output volume decreased: \(detail), output: \(route), \(self.telemetryStream.audioContext()), Maps marked on: \(self.mapsTest)")
-            }
+            guard let new = change.newValue else { return }
+            DispatchQueue.main.async { self?.readOutput(new, source: "observer") }
         }
         routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
-              object: nil, queue: .main) { [weak self] _ in
+              object: nil, queue: .main) { [weak self] note in
             guard let self = self, self.connected else { return }
             let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }
-            self.add("ev", "Audio route: " + ports.joined(separator: ", "))
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            self.add("ev", "Audio route: " + ports.joined(separator: ", ") + " reason=\(reason)")
+            self.routeChanges = self.routeChanges.filter { Date().timeIntervalSince($0) < 45 } + [Date()]
+            if self.routeChanges.count >= 3 { self.routeWarning = "Audio output changed repeatedly. Check the cable and DAC while parked." }
+            self.readOutput(AVAudioSession.sharedInstance().outputVolume, source: "route")
         }
-        add("ev", "R15 Link 0.9.5 launched")
+        if !eventHistory.isEmpty && !UserDefaults.standard.bool(forKey: "r15.import96") {
+            for item in eventHistory { journal.append("previous", item) }
+            journal.finish()
+            if journal.failure == nil { UserDefaults.standard.set(true, forKey: "r15.import96") }
+        }
+        add("ev", "R15 Link 0.9.6 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
@@ -153,8 +175,36 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             options: [CBCentralManagerOptionRestoreIdentifierKey: "r15link.central"])
     }
 
+    private func readOutput(_ value: Float, source: String) {
+        guard connected, value.isFinite else { return }
+        defer { lastOutput = value }
+        guard let previous = lastOutput, abs(previous - value) > 0.001 else { return }
+        let speed = telemetry.speed.map { "\($0) km/h" } ?? "speed unknown"
+        let info = "\(Int((previous * 100).rounded()))% to \(Int((value * 100).rounded()))% at \(speed)"
+        if value < previous { lastVolumeDrop = info }
+        add("ev", "Output volume \(info), \(source), \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
+    }
+
+    private func tick() {
+        guard connected else { return }
+        let session = AVAudioSession.sharedInstance()
+        readOutput(session.outputVolume, source: "sample")
+        if Date().timeIntervalSince(lastPulse) >= 15 {
+            lastPulse = Date()
+            let ports = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+            add("ev", "Snapshot: packets=\(rxCount), km/h=\(telemetry.speed ?? -1), rpm=\(telemetry.rpm ?? -1), output=\(ports), iOS reading=\(Int(session.outputVolume * 100))%, \(telemetryStream.audioContext())")
+        }
+        switch watch.check(ProcessInfo.processInfo.systemUptime) {
+        case 1: add("er", "No bike data for 10 seconds")
+        case 2:
+            if autoReconnect && wantsConnection { fail("Bike data stalled for 25 seconds") }
+        default: break
+        }
+    }
+
     private let clock = ISO8601DateFormatter()
     func add(_ kind: String, _ text: String) {
+        journal.append(kind, text)
         DispatchQueue.main.async {
             let line = LogLine(kind: kind, text: text)
             self.log.append(line)
@@ -254,6 +304,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func stop() {
+        add("ev", "Stop requested")
+        restartUsed = false
         encryptionRecovery = .none
         wantsConnection = false
         retry?.cancel()
@@ -261,6 +313,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         central.stopScan()
         clearLink()
         status = "stopped"
+        journal.finish()
     }
 
     func connectTo(_ p: CBPeripheral) {
@@ -290,6 +343,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         bike = p
         p.delegate = self
         waitingForBike = true
+        pendingStarted = Date()
         found.removeAll()
         status = "waiting for bike ignition"
         add("ev", "iOS reconnect pending for the saved bike")
@@ -319,7 +373,24 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
     }
 
+    private func observeNearby(_ p: CBPeripheral) {
+        guard nearbyTimeout == nil, !restartUsed, autoReconnect else { return }
+        let task = DispatchWorkItem { [weak self, weak p] in
+            guard let self = self, let p = p, self.bike === p, self.waitingForBike,
+                  self.autoReconnect, self.wantsConnection, self.central.state == .poweredOn else { return }
+            if p.state == .connected { self.discover(p); return }
+            self.restartUsed = true
+            self.add("ev", "Nearby saved connection stalled. Restarting discovery once")
+            self.fail("Saved bike connection stalled")
+        }
+        nearbyTimeout = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: task)
+    }
+
     private func discover(_ p: CBPeripheral) {
+        nearbyTimeout?.cancel()
+        nearbyTimeout = nil
+        pendingStarted = nil
         scanEnd?.cancel()
         central.stopScan()
         waitingForBike = false
@@ -345,6 +416,22 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func clearLink(keepPending: Bool = false) {
+        nearbyTimeout?.cancel()
+        nearbyTimeout = nil
+        monitor?.invalidate()
+        monitor = nil
+        lastOutput = nil
+        lastBurst.removeAll()
+        routeChanges.removeAll()
+        pendingGuide = nil
+        writingGuide = false
+        guideStatus = "Waiting for bike"
+        pendingStarted = nil
+        if connected {
+            add("ev", "Session closed. Received \(rxCount) packets. \(telemetryStream.audioContext())")
+            journal.finish()
+            rxCount = 0
+        }
         scanEnd?.cancel()
         if central.isScanning { central.stopScan() }
         queuedTrack = nil
@@ -405,10 +492,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard bike != nil else { return }
         deadline?.cancel()
         encryptionRecovery = .none
+        add("er", reason)
         clearLink()
         lastFailure = reason
         status = reason
-        add("er", reason)
         guard retryable, autoReconnect, wantsConnection, central.state == .poweredOn else { return }
         let delay = attempts >= 3 ? 4 : Double(max(1, attempts) * 2)
         status = attempts >= 3 ? "retry limit reached — checking nearby devices" : "retrying in \(Int(delay))s"
@@ -455,6 +542,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         return out
     }
     func sendAuth() {
+        guard linkReadyAt != nil, bike?.state == .connected else { return }
         guard !waitingForAuth, !connected, !retryRegistrationAfterWrite else { return }
         beginAuthentication(register: !UserDefaults.standard.bool(forKey: registrationKey))
     }
@@ -508,6 +596,16 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             attempts = 0
             UserDefaults.standard.set(true, forKey: registrationKey)
             activeRide = ActiveRide()
+            restartUsed = false
+            routeWarning = ""
+            lastVolumeDrop = "None observed this session"
+            lastPulse = .distantPast
+            watch.received(ProcessInfo.processInfo.systemUptime)
+            monitor?.invalidate()
+            monitor = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+            lastSeen = Date()
+            UserDefaults.standard.set(lastSeen, forKey: "ride.seen")
+            tick()
             postConnectionAlert(connected: true)
         }
     }
@@ -527,7 +625,23 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         flushTrack()
     }
 
+    func sendGuide(_ guide: GuidanceFrame) {
+        guard connected else { guideStatus = "Waiting for bike"; return }
+        pendingGuide = guide
+        flushTrack()
+    }
+
     private func flushTrack() {
+        if let guide = pendingGuide, connected, let p = bike, p.identifier == savedBikeID,
+           p.state == .connected, let c = rxChar, !waitingForAuth, !writeInFlight, pendingWrite.isEmpty {
+            pendingGuide = nil
+            pendingWrite = guide.data(guideCounter)
+            guideCounter &+= 1
+            writingGuide = true
+            guideStatus = "Sending guidance"
+            sendNextChunk(to: p, on: c)
+            return
+        }
         guard syncTFT, connected, let track = queuedTrack, let p = bike,
               p.identifier == savedBikeID, p.state == .connected, let c = rxChar,
               !waitingForAuth, !writeInFlight, pendingWrite.isEmpty else { return }
@@ -561,6 +675,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             add("tx", "Yamaha UART write (\(count) bytes)")
         }
         if !writeInFlight, pendingWrite.isEmpty, connected {
+            if writingGuide {
+                writingGuide = false
+                guideStatus = "Sent to bike · display unconfirmed"
+                add("ev", "Navigation display write completed")
+            }
             if writingTrack {
                 writingTrack = false
                 mediaStatus = "Sent via Bluetooth · check TFT"
@@ -615,6 +734,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                 if p.state == .connected { discover(p) }
                 else if p.state == .disconnected { requestConnection(p) }
                 else { status = "Bike nearby — iOS connecting" }
+                if waitingForBike { observeNearby(p) }
             } else {
                 add("ev", "Bike name found with a changed Bluetooth identifier. Select it to confirm.")
                 found = [Found(id: p.identifier, name: name, rssi: rssi.intValue, peripheral: p)]
@@ -667,6 +787,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             waitingForBike = true
             found.removeAll()
             status = "Waiting for bike ignition"
+            pendingStarted = Date()
+            checkSavedBike()
             attempts = 0
             encryptionRecovery = .none
             return
@@ -681,6 +803,14 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             fail("bike removed the saved Bluetooth pairing" + connectionError(error), retryable: false)
             return
         }
+        if waitingForBike, error == nil, let start = pendingStarted, Date().timeIntervalSince(start) < 1.5 {
+            add("ev", "Coalescing immediate disconnect while reconnect is pending")
+            setDeadline(seconds: 1.6) { manager in
+                guard manager.waitingForBike, manager.bike === p, manager.wantsConnection else { return }
+                manager.checkSavedBike()
+            }
+            return
+        }
         let duration = linkOpenedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
         let reason = "Bluetooth disconnected" + (duration.map { " after \($0) ms" } ?? "") + connectionError(error)
         let transportWasReady = linkReadyAt != nil
@@ -690,7 +820,16 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             clearLink()
             attempts = 0
             lastFailure = nil
-            waitForBike(p)
+            retry?.cancel()
+            status = "Waiting for bike"
+            let restart = DispatchWorkItem { [weak self] in
+                guard let self = self, self.bike == nil, self.wantsConnection, self.autoReconnect,
+                      self.central.state == .poweredOn else { return }
+                self.waitForBike(p)
+                self.checkSavedBike()
+            }
+            retry = restart
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: restart)
             return
         }
         if attempts == 0 { attempts = 1 }
@@ -835,6 +974,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
         if connected {
             var sample = telemetry
+            watch.received(ProcessInfo.processInfo.systemUptime)
             let priorEdges = telemetryStream.volumeDownEdges
             let priorRecords = telemetryStream.volumeRecords
             let sampledSpeed = telemetryStream.ingest(d, into: &sample)
@@ -844,14 +984,28 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             }
             if telemetryStream.volumeDownEdges > priorEdges {
                 let speed = sample.speed.map { "\($0) km/h" } ?? "speed unavailable"
-                bikeVolumeSignal = "Down signal at \(speed), ignored"
+                let now = Date()
+                lastBurst = lastBurst.filter { now.timeIntervalSince($0) <= 2 }
+                for _ in priorEdges..<telemetryStream.volumeDownEdges { lastBurst.append(now) }
+                bikeVolumeSignal = lastBurst.count >= 3 ? "\(lastBurst.count) down signals in 2s at \(speed)" : "Down signal at \(speed), ignored"
+                readOutput(AVAudioSession.sharedInstance().outputVolume, source: "bike signal")
                 add("ev", "Bike 011D down signal ignored at \(speed), \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
             }
             if sampledSpeed, let before = telemetry.speed, let after = sample.speed,
                before <= 100, after > 100 {
                 add("ev", "Speed \(before) to \(after) km/h, \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
             }
-            if sample != telemetry { telemetry = sample }
+            if sample != telemetry {
+                telemetry = sample
+                if let km = sample.odometer, km > 0, km != lastOdo {
+                    lastOdo = km
+                    UserDefaults.standard.set(km, forKey: "ride.odo")
+                }
+                if let volts = sample.battery, volts > 0, volts != lastBattery {
+                    lastBattery = volts
+                    UserDefaults.standard.set(volts, forKey: "ride.battery")
+                }
+            }
             activeRide?.update(sample, sampledSpeed: sampledSpeed)
         }
     }
@@ -862,10 +1016,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         retryRegistrationAfterWrite = false
         if let error = error {
             pendingWrite.removeAll()
+            if writingGuide { writingGuide = false; guideStatus = "Display transfer failed" }
             if writingTrack { writingTrack = false; mediaStatus = "Transfer failed — retry" }
             let reason = "Yamaha UART write failed" + connectionError(error)
             if waitingForAuth || retryRegistration { interruptedSetup(reason) }
-            else { add("er", reason) }
+            else { add("er", reason); flushTrack() }
             return
         }
         if retryRegistration {

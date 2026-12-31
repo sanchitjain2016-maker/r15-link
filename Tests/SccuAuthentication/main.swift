@@ -123,3 +123,34 @@ precondition(Array(display[35...39]) == [5,0x9B,30,0,66])
 precondition(Array(display[68...70]) == [5,0x9C,30])
 precondition(display[97...100].allSatisfy { $0 == 0 } && display[101] == 255)
 print("Display-only track fields, Unicode truncation and checksum passed.")
+
+do {
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let store = SessionJournal(folder: temp)
+    for i in 0...325 { store.append("ev", "test \(i) YCCU_AB1234") }
+    let a = store.current!
+    let copy = try store.snapshot(a)
+    defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+    store.append("er","end")
+    store.finish()
+    store.append("ev","new attempt")
+    let old = try String(contentsOf: a, encoding: .utf8)
+    let snapshot = try String(contentsOf: copy, encoding: .utf8)
+    precondition(old.contains("test 0 ") && old.contains("test 325 ") && !old.contains("AB1234"))
+    precondition(old.contains("ER end") && !snapshot.contains("ER end") && !old.contains("new attempt"))
+    precondition(SessionJournal(folder:temp).files().count == 2)
+    var w = LinkWatch()
+    w.received(0)
+    precondition(w.check(11) == 1)
+    precondition(w.check(15) == 0)
+    w.received(16)
+    precondition(w.check(25) == 0)
+    precondition(w.check(41) == 2)
+    let turn = GuidanceFrame(instruction:"Turn left onto Main",metres:120,remaining:4200,minutes:12).data(15)
+    precondition(turn.count == 112 && turn[5] == 16 && turn[6] == 4 && turn[7] == 4 && turn[8] == 176)
+    precondition(turn[18] == 196 && turn[20] == 42 && turn[110] == 15 && turn.reduce(UInt8(0), &+) == 0)
+    precondition(GuidanceFrame.stop.data(0)[5] == 0)
+    precondition(GuidanceFrame(instruction:"Turn right",metres:1,remaining:2,minutes:1).icon == 1)
+    print("Session archive, privacy, snapshot, stalled link and TFT navigation checks passed.")
+}

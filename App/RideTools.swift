@@ -83,7 +83,7 @@ struct PhoneToolsView: View {
                     .disabled(!ble.connected)
                 Text("Manual log marker for this connection only. Set while parked. Direct iOS controls are invisible to the bike signal monitor.")
                     .font(.footnote).foregroundStyle(.secondary)
-                Text("Includes manual changes. Copy Log keeps the latest 300 events on this iPhone across launches. Clear removes them.")
+                Text("Session logs include manual volume changes when iOS reports them. System readings can be delayed or missing.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Calls") {
@@ -176,14 +176,15 @@ struct LabeledContentRow: View {
     }
 }
 
-private struct ParkingPin: Codable {
+struct ParkingPin: Codable, Identifiable {
+    var id: Date { savedAt }
     let latitude: Double
     let longitude: Double
     let savedAt: Date
     var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
 }
 
-private final class ParkingLocation: NSObject, ObservableObject, CLLocationManagerDelegate {
+final class ParkingLocation: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var pin: ParkingPin?
     @Published private(set) var message = ""
     private let manager = CLLocationManager()
@@ -242,30 +243,50 @@ private final class ParkingLocation: NSObject, ObservableObject, CLLocationManag
 }
 
 struct NavigationToolsView: View {
-    @StateObject private var parking = ParkingLocation()
-    @State private var destination = ""
+    @EnvironmentObject var parking: ParkingLocation
+    @EnvironmentObject var nav: RideNavigator
+    @AppStorage("ride.savedPlaces") private var savedData = Data()
+    @State var destination: String = ""
+    private var places: [String] { (try? JSONDecoder().decode([String].self, from: savedData)) ?? [] }
+    private func savePlace(_ name: String) {
+        savedData = (try? JSONEncoder().encode([name] + places.filter { $0 != name })) ?? savedData
+    }
+
     @State private var matches: [MKMapItem] = []
     @State private var searching = false
     @State private var searchStatus = ""
 
     var body: some View {
         Form {
-            Section("Directions") {
+            GuidancePanel()
+            if !places.isEmpty {
+                Section("Saved places") {
+                    ForEach(places, id: \.self) { name in
+                        Button(name) { destination = name; search() }.disabled(searching)
+                    }
+                }
+            }
+            Section("Destination") {
                 TextField("Destination", text: $destination).submitLabel(.search).onSubmit(search)
-                Button(searching ? "Searching…" : "Find in Apple Maps", action: search)
+                Button(searching ? "Searching…" : "Find routes", action: search)
                     .disabled(searching || destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if !searchStatus.isEmpty { Text(searchStatus).foregroundStyle(.secondary) }
                 ForEach(matches.indices, id: \.self) { index in
                     let item = matches[index]
-                    Button {
-                        item.openInMaps(launchOptions: [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving])
-                    } label: {
+                    HStack {
+                        Button { nav.start(item) } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.name ?? "Destination")
                             if let address = item.placemark.title {
                                 Text(address).font(.caption).foregroundStyle(.secondary)
                             }
+                            Text("Start route").font(.caption.bold()).foregroundColor(.blue)
                         }
+                        }.buttonStyle(.borderless)
+                        Spacer()
+                        Button { savePlace(item.placemark.title ?? item.name ?? destination) } label: {
+                            Image(systemName: places.contains(item.placemark.title ?? item.name ?? destination) ? "bookmark.fill" : "bookmark")
+                        }.buttonStyle(.borderless).accessibilityLabel("Save place")
                     }
                 }
             }
@@ -286,6 +307,7 @@ struct NavigationToolsView: View {
             }
         }
         .navigationTitle("Navigation")
+        .onAppear { if !destination.isEmpty && matches.isEmpty { search() } }
     }
 
     private func search() {
@@ -296,6 +318,7 @@ struct NavigationToolsView: View {
         matches = []
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
+        if let pin = parking.pin { request.region = MKCoordinateRegion(center: pin.coordinate, latitudinalMeters: 20000, longitudinalMeters: 20000) }
         Task { @MainActor in
             defer { searching = false }
             do {

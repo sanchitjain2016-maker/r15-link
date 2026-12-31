@@ -33,7 +33,7 @@ struct RideHistoryView: View {
     }
 }
 
-private struct FuelFill: Codable, Identifiable {
+struct FuelFill: Codable, Identifiable {
     var id = UUID()
     let date: Date
     let odometer: Double

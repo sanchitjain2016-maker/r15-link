@@ -18,6 +18,8 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     private var manager: SPTSessionManager?
     private var busy = false
     private var visible = false
+    private var connectLimit: Timer?
+    private var loginLimit: Timer?
     private var retry: Timer?
     private var delay: TimeInterval = 3
     private var config: SPTConfiguration {
@@ -63,6 +65,14 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         configuration.playURI = ""
         manager = SPTSessionManager(configuration: configuration, delegate: self)
         busy = true
+        loginLimit?.invalidate()
+        loginLimit = Timer.scheduledTimer(withTimeInterval: 90, repeats: false) { [weak self] _ in
+            guard let self = self, self.busy else { return }
+            self.manager = nil
+            self.busy = false
+            self.message = "Authorization timed out. Restoring the previous session."
+            self.reconnect()
+        }
         message = "Approve access in Spotify. If canceled, tap Connect again."
         manager?.initiateSession(with: .appRemoteControl, options: .clientOnly, campaign: nil)
     }
@@ -74,6 +84,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
 
     func sessionManager(manager: SPTSessionManager, didInitiate session: SPTSession) {
         guard manager === self.manager else { return }
+        loginLimit?.invalidate()
         busy = false
         manager.session = session
         linked = true
@@ -89,10 +100,12 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
 
     func sessionManager(manager: SPTSessionManager, didFailWith error: Error) {
         guard manager === self.manager else { return }
+        loginLimit?.invalidate()
         busy = false
+        report?("Spotify authorization error \((error as NSError).code)")
         message = "Spotify authorization unavailable. Check network or reconnect."
         if manager.session != nil { scheduleRetry() }
-        else { self.manager = nil; restore() }
+        else { self.manager = nil; restore(); scheduleRetry() }
     }
 
     func setVisible(_ active: Bool) {
@@ -119,6 +132,13 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         client.connectionParameters.accessToken = session.accessToken
         connecting = true
         message = "Connecting to Spotify..."
+        connectLimit?.invalidate()
+        connectLimit = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self, weak client] _ in
+            guard let self = self, let client = client, self.remote === client, self.connecting else { return }
+            self.stopRemote()
+            self.report?("Spotify connection timed out")
+            self.scheduleRetry()
+        }
         client.connect()
     }
 
@@ -132,6 +152,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     }
 
     private func stopRemote() {
+        connectLimit?.invalidate()
         refreshTimer?.invalidate()
         connecting = false
         current = nil
@@ -146,6 +167,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     func disconnect() {
         retry?.invalidate()
         manager = nil
+        loginLimit?.invalidate()
         busy = false
         linked = false
         UserDefaults.standard.set(false, forKey: "spotifyLinked")
@@ -158,6 +180,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         guard appRemote === remote, visible else { appRemote.disconnect(); return }
         connecting = false
         if connected { refresh(); return }
+        connectLimit?.invalidate()
         delay = 3
         connected = true
         report?("Spotify remote connected")
@@ -196,7 +219,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) {
         guard appRemote === remote else { return }
         stopRemote()
-        report?("Spotify remote unavailable. Retrying automatically.")
+        report?("Spotify remote unavailable (\((error as NSError?)?.code ?? 0)). Retrying automatically.")
         message = "Waiting for Spotify playback on this iPhone. Retrying automatically."
         scheduleRetry()
     }
@@ -248,7 +271,13 @@ struct SpotifySection: View {
                 }.buttonStyle(.borderless)
                 Button("Refresh playback") { spotify.refresh() }
             } else {
-                Button(spotify.linked ? "Reconnect Spotify manually" : "Connect Spotify") { spotify.authorize() }
+                if spotify.linked {
+                    Button("Retry saved connection") { spotify.reconnect() }
+                    Button("Open Spotify to wake playback") {
+                        if let url = URL(string: "spotify:") { UIApplication.shared.open(url) }
+                    }
+                    Button("Authorize again") { spotify.authorize() }
+                } else { Button("Connect Spotify") { spotify.authorize() } }
                 Text("Approve once for automatic reconnect. Manual connection may resume playback.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

@@ -1,211 +1,279 @@
 import SwiftUI
 import UIKit
+import MapKit
 
 struct ContentView: View {
     @EnvironmentObject var ble: BikeBLE
+    @EnvironmentObject var spotify: SpotifyController
+    @EnvironmentObject var nav: RideNavigator
+    @StateObject private var parking = ParkingLocation()
     @State private var raw = ""
-    @State private var showConfig = false
-    @State private var copiedLog = false
     @State private var activeTool: Tool?
-
-    private enum Tool: String, Identifiable {
-        case phone, navigation, history, fuel
+    @State private var showConfig = false
+    @State private var expanded = false
+    @AppStorage("ride.oilDue") private var oil = ""
+    @AppStorage("ride.showFuel") private var showFuel = true
+    @AppStorage("ride.showOil") private var showOil = true
+    @AppStorage("ride.showParking") private var showParking = true
+    @AppStorage("ride.showRides") private var showRides = true
+    @AppStorage("r15link.fuelFills") private var fuelData = Data()
+    @AppStorage("ride.since") private var since = 0.0
+    enum Tool: String, Identifiable {
+        case phone, navigation, history, fuel, logs, stations, live
         var id: String { rawValue }
     }
-
-    private let accent = Color(red: 0.96, green: 0.79, blue: 0.32)
-    private let canvas = Color(white: 0.035)
-    private let panel = Color(white: 0.085)
-    private let outline = Color.white.opacity(0.1)
-    private let detail = Color.white.opacity(0.67)
-
+    private let ink = Color(red:0.045,green:0.18,blue:0.46)
+    private let accent = Color(red:0.06,green:0.28,blue:0.73)
+    private let canvas = Color(red:0.94,green:0.95,blue:0.975)
+    private let panel = Color.white
+    private let detail = Color(red:0.3,green:0.37,blue:0.49)
+    private let outline = Color.black.opacity(0.06)
+    private var odo: Double? { (ble.telemetry.odometer ?? 0) > 0 ? ble.telemetry.odometer : ble.lastOdo }
+    private var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "" }
     var body: some View {
-        ZStack {
-            canvas.ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 0) {
-                    header
-                    VStack(alignment: .leading, spacing: 12) {
-                        connectionPanel
-                        telemetry
-                        rideTools
-                        if !ble.found.isEmpty { devicesList }
-                        logView
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 20)
+        VStack(spacing:0) {
+            HStack {
+                Button { showConfig = true } label: { Image(systemName:"line.3.horizontal").frame(width:44,height:44) }.accessibilityLabel("Settings")
+                Spacer()
+                Text("R15  LINK").font(.title3.bold()).italic().tracking(2)
+                Spacer()
+                Button { activeTool = .live } label: { Image(systemName:"speedometer").frame(width:44,height:44) }.accessibilityLabel("Live readings")
+            }.font(.title2).padding(.horizontal,10).padding(.bottom,5).foregroundColor(.white).background(ink)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing:14) {
+                        connection.id("top")
+                        if !ble.connected && !ble.found.isEmpty { devicesList }
+                        if let cue = nav.current {
+                            card("Next turn","arrow.triangle.turn.up.right.diamond.fill",.navigation) {
+                                Text("\(cue.metres) m · \(cue.instruction)").font(.title3.bold())
+                            }
+                        }
+                        if ble.connected {
+                            card("Live readings","speedometer",.live) { liveGrid }
+                        }
+                        card("Music & audio","headphones",.phone) {
+                            Text(spotify.track.isEmpty ? (spotify.linked ? "Spotify · waiting for playback" : "Connect Spotify") : spotify.track).font(.headline)
+                            Text(ble.syncTFT ? (ble.connected ? ble.mediaStatus : "Waiting for bike") : "Title sync off").font(.caption).foregroundColor(detail)
+                            if !ble.routeWarning.isEmpty { Text(ble.routeWarning).font(.caption).foregroundColor(.red) }
+                            if ble.bikeVolumeSignal.contains("signals") { Text(ble.bikeVolumeSignal).font(.caption.bold()).foregroundColor(.red) }
+                        }
+                        card("Navigation","map.fill",.navigation) {
+                            HStack {
+                                shortcut("Route","arrow.triangle.turn.up.right.diamond.fill",.navigation)
+                                shortcut("Saved","bookmark.fill",.navigation)
+                                shortcut("Petrol","fuelpump.fill",.stations)
+                            }
+                        }
+                        if showParking { parkingCard }
+                        if showRides { ridesCard }
+                        if showFuel { fuelCard }
+                        if showOil { oilCard }
+                        card("Battery voltage","bolt.fill",.live) {
+                            Text(number(ble.telemetry.battery ?? ble.lastBattery,unit:"V")).font(.title.bold())
+                            Text(ble.telemetry.battery == nil ? "Last saved reading" : "Live reading").font(.caption).foregroundColor(detail)
+                        }
+                        card("Session logs","doc.text.fill",.logs) {
+                            Text(ble.journal.failure ?? "Saved automatically · Open to review or share").font(.subheadline)
+                        }
+                        Button("Customize home") { showConfig = true }.buttonStyle(.borderedProminent).controlSize(.large)
+                        Text("R15 Link   /   v\(version)").font(.caption).foregroundColor(detail)
+                    }.padding(16).frame(maxWidth:600).frame(maxWidth:.infinity)
                 }
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
+                HStack(spacing:0) {
+                    Button { withAnimation { proxy.scrollTo("top",anchor:.top) } } label: { dock("Home","house.fill") }
+                    Button { activeTool = .fuel } label: { dock("Fuel","fuelpump.fill") }
+                    Button { activeTool = .navigation } label: { dock("Route","location.fill") }
+                    Button { activeTool = .history } label: { dock("Rides","flag.fill") }
+                    Button { activeTool = .logs } label: { dock("Logs","doc.text.fill") }
+                }.foregroundColor(.white).padding(.vertical,9).background(ink)
             }
         }
-        .preferredColorScheme(.dark)
-        .tint(accent)
-        .sheet(isPresented: $showConfig) { settings }
-        .sheet(item: $activeTool) { tool in
+        .background(canvas).foregroundColor(ink).preferredColorScheme(.light).tint(accent)
+        .onAppear { if since == 0 && ble.connected { since = Date().timeIntervalSince1970 } }
+        .onChange(of:ble.connected) { value in if value && since == 0 { since = Date().timeIntervalSince1970 } }
+        .sheet(isPresented:$showConfig) { settings }
+        .sheet(item:$activeTool) { tool in
             NavigationView {
-                toolView(tool)
-                    .toolbar { Button("Done") { activeTool = nil } }
-            }
-            .navigationViewStyle(.stack)
-            .preferredColorScheme(.dark)
-            .tint(accent)
+                toolView(tool).toolbar { Button("Done") { activeTool = nil } }
+            }.navigationViewStyle(.stack).environmentObject(parking).environmentObject(nav)
+                .environmentObject(spotify).environmentObject(ble).tint(accent).preferredColorScheme(.light)
         }
     }
 
-    private var header: some View {
-        Color.black
-            .frame(height: 196)
-            .overlay {
-                GeometryReader { geometry in
-                    Image("BatSignal")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                }
-                .accessibilityHidden(true)
-            }
-            .overlay {
-                LinearGradient(stops: [
-                    .init(color: .black.opacity(0.82), location: 0),
-                    .init(color: .clear, location: 0.43),
-                    .init(color: .clear, location: 0.59),
-                    .init(color: canvas, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-                .allowsHitTesting(false)
-            }
-            .overlay(alignment: .top) {
-                HStack {
-                    Text("R15 LINK")
-                        .font(.system(.title2, design: .monospaced).weight(.black))
-                        .tracking(2)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: 12)
-                    Button { showConfig = true } label: {
-                        Image(systemName: "gearshape")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                            .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(outline))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Settings")
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-            }
+    private func dock(_ title:String,_ icon:String) -> some View {
+        VStack(spacing:4) { Image(systemName:icon).font(.title3); Text(title).font(.caption2.bold()) }
+            .frame(maxWidth:.infinity,minHeight:44)
     }
-
-    private var connectionPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                sectionTitle("Connection")
-                Spacer()
-                Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"))
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(detail)
-            }
-            Label {
-                Text(ble.status).font(.headline).fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: ble.connected ? "checkmark.circle.fill" : "circle.dotted")
-                    .foregroundStyle(ble.connected ? accent : detail)
-            }
-            Button { ble.start() } label: {
-                Label("Connect & Authenticate", systemImage: "bolt.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .padding(.horizontal, 8)
-                    .foregroundStyle(.black)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 10))
-            }
-            .buttonStyle(.plain)
-            HStack {
-                Button("Send Auth") { ble.sendAuth() }
-                    .buttonStyle(.bordered)
-                Spacer()
-                Button("Stop", role: .destructive) { ble.stop() }
-                    .buttonStyle(.bordered)
+    private func shortcut(_ title:String,_ icon:String,_ tool:Tool) -> some View {
+        Button { activeTool = tool } label: {
+            VStack {
+                Image(systemName:icon).font(.title2).frame(width:52,height:46).background(canvas,in:RoundedRectangle(cornerRadius:12))
+                Text(title).font(.caption.bold())
+            }.frame(maxWidth:.infinity)
+        }
+    }
+    private func card<V: View>(_ title:String,_ icon:String,_ tool:Tool?,@ViewBuilder content: () -> V) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            Button { if let tool = tool { activeTool = tool } else { showConfig = true } } label: {
+                HStack {
+                    Label(title,systemImage:icon).font(.headline)
+                    Spacer()
+                    Image(systemName:"chevron.right").font(.caption.bold()).foregroundColor(detail)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Divider()
+            content()
+        }.padding(16).panelSurface(panel,outline:outline)
+    }
+    private var days: String {
+        guard since > 0 else { return "—" }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for:Date(timeIntervalSince1970:since))
+        return String(max(1,(calendar.dateComponents([.day],from:start,to:calendar.startOfDay(for:Date())).day ?? 0)+1))
+    }
+    private var connection: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack(spacing:14) {
+                ZStack {
+                    Circle().fill(canvas)
+                    Circle().stroke(accent.opacity(0.2),lineWidth:5).padding(5)
+                    Text("R15").font(.title2.bold()).italic()
+                }.frame(width:68,height:68)
+                VStack(alignment:.leading,spacing:5) {
+                    Label(ble.connected ? "CONNECTED" : "DISCONNECTED",systemImage:"circle.fill")
+                        .font(.caption.bold()).foregroundColor(ble.connected ? Color(red:0,green:0.44,blue:0.3) : .red)
+                    Text(ble.status).font(.subheadline.bold()).fixedSize(horizontal:false,vertical:true)
+                    if !ble.connected, let seen = ble.lastSeen { Text("Last linked \(seen.formatted(date:.abbreviated,time:.shortened))").font(.caption).foregroundColor(detail) }
+                }
             }
             Divider()
-            if !ble.connected {
-                Button("Rescan without forgetting pairing") { ble.stop(); ble.start() }
-                    .font(.subheadline)
-            }
-            Toggle("Auto-reconnect", isOn: $ble.autoReconnect)
-                .font(.subheadline.weight(.semibold))
-        }
-        .padding(16)
-        .panelSurface(panel, outline: outline)
-    }
-
-    private var telemetry: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Live bike data")
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140))], spacing: 8) {
-                tile("Speed", ble.telemetry.speed.map { "\($0) km/h" } ?? "—")
-                tile("Engine", ble.telemetry.rpm.map { "\($0) rpm" } ?? "—")
-                tile("Odometer", number(ble.telemetry.odometer, unit: "km"))
-                tile("Battery", number(ble.telemetry.battery, unit: "V"))
-                tile("Gear", ble.telemetry.gear.map { $0 == 0 ? "N" : "\($0)" } ?? "—")
-                tile("Coolant", ble.telemetry.coolant.map { "\($0) °C" } ?? "—")
-                tile("Throttle", number(ble.telemetry.throttle, unit: "%"))
+            HStack {
+                stat("Days linked",days)
+                Divider().frame(height:44)
+                stat("Odometer",number(odo,unit:"km"))
             }
             if !ble.connected {
-                Text("Live readings appear after Yamaha authentication.")
-                    .font(.caption).foregroundStyle(detail)
+                Button { ble.start() } label: { Label("Connect bike",systemImage:"bolt.fill").frame(maxWidth:.infinity,minHeight:32) }.buttonStyle(.borderedProminent)
+                if ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
+                    Text("Accept the iPhone pairing prompt while parked. If the saved pairing is rejected repeatedly, check the bike in Bluetooth Settings.").font(.footnote)
+                }
             }
+            DisclosureGroup("Connection options", isExpanded:$expanded) {
+                VStack(alignment:.leading,spacing:12) {
+                    Toggle("Auto-reconnect",isOn:$ble.autoReconnect)
+                    if !ble.connected { Button("Rescan without forgetting pairing") { ble.stop(); ble.start() } }
+                    Button("Stop connection",role:.destructive) { ble.stop() }
+                }.padding(.top,12)
+            }.font(.subheadline.weight(.semibold))
+        }.padding(16).panelSurface(panel,outline:outline)
+    }
+    private func stat(_ label:String,_ value:String) -> some View {
+        VStack(spacing:4) {
+            Text(label).font(.caption).foregroundColor(detail)
+            Text(value).font(.system(.title3,design:.rounded).bold()).monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
+        }.frame(maxWidth:.infinity)
+    }
+    private var liveGrid: some View {
+        LazyVGrid(columns:[GridItem(.adaptive(minimum:118))],spacing:14) {
+            stat("Speed",ble.telemetry.speed.map { "\($0) km/h" } ?? "—")
+            stat("Engine",ble.telemetry.rpm.map { "\($0) rpm" } ?? "—")
+            stat("Gear",ble.telemetry.gear.map { $0 == 0 ? "N" : "\($0)" } ?? "—")
+            stat("Coolant",ble.telemetry.coolant.map { "\($0) °C" } ?? "—")
+            stat("Throttle",number(ble.telemetry.throttle,unit:"%"))
+            stat("Battery",number(ble.telemetry.battery,unit:"V"))
         }
     }
-
-    private func number(_ value: Double?, unit: String) -> String {
+    private var parkingCard: some View {
+        card("Parking location","parkingsign.circle.fill",.navigation) {
+            if let pin = parking.pin {
+                Text(pin.savedAt.formatted(date:.abbreviated,time:.shortened)).font(.subheadline.bold())
+                Map(coordinateRegion:.constant(MKCoordinateRegion(center:pin.coordinate,latitudinalMeters:600,longitudinalMeters:600)),interactionModes:[],annotationItems:[pin]) { item in
+                    MapMarker(coordinate:item.coordinate,tint:accent)
+                }.frame(height:130).clipShape(RoundedRectangle(cornerRadius:12)).id(pin.savedAt)
+            }
+            Button("Save my parking spot") { parking.save() }
+            if !parking.message.isEmpty { Text(parking.message).font(.caption) }
+        }
+    }
+    private var ridesCard: some View {
+        let rides = ble.rideHistory.filter { Calendar.current.isDate($0.started,equalTo:Date(),toGranularity:.month) }
+        return card("Riding log","flag.fill",.history) {
+            if let ride = ble.rideHistory.first {
+                Text(ride.started.formatted(date:.abbreviated,time:.shortened)).font(.headline)
+                HStack { stat("Latest ride",number(ride.distance,unit:"km")); stat("Time","\(Int(ride.duration/60)) min") }
+                Text("This month · \(rides.count) sessions · \(number(rides.compactMap { $0.distance }.reduce(0,+),unit:"km"))").font(.caption)
+            } else { Text("Your first completed ride will appear here.").font(.subheadline) }
+        }
+    }
+    private var fuelCard: some View {
+        let fills = (try? JSONDecoder().decode([FuelFill].self,from:fuelData)) ?? []
+        let month = fills.filter { Calendar.current.isDate($0.date,equalTo:Date(),toGranularity:.month) }
+        let fuel = fills.dropLast().reduce(0.0) { $0 + $1.litres }
+        let economy = fuel > 0 ? ((fills.first?.odometer ?? 0) - (fills.last?.odometer ?? 0))/fuel : nil
+        return card("Fuel consumption","fuelpump.fill",.fuel) {
+            HStack { stat("Added this month",number(month.isEmpty ? nil : month.reduce(0.0) { $0 + $1.litres },unit:"L")); stat("All full fills",number(economy,unit:"km/L")) }
+            Text("Calculated from your full-tank entries.").font(.caption).foregroundColor(detail)
+        }
+    }
+    private var oilCard: some View {
+        card("Engine oil","drop.fill",nil) {
+            if let target = Double(oil), target > 0, target.isFinite {
+                Text("Your reminder · \(number(target,unit:"km"))")
+                if let km = odo { Text(km >= target ? "Reminder reached" : number(target-km,unit:"km") + " remaining").font(.headline) }
+            } else { Button("Set an odometer reminder") { showConfig = true } }
+        }
+    }
+    private func number(_ value: Double?,unit:String) -> String {
         value.map { $0.formatted(.number.precision(.fractionLength(1))) + " " + unit } ?? "—"
     }
-
-    private var rideTools: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145))], spacing: 8) {
-            toolButton("Phone & media", icon: "headphones", tool: .phone)
-            toolButton("Navigation", icon: "location", tool: .navigation)
-            toolButton("Ride history", icon: "clock.arrow.circlepath", tool: .history)
-            toolButton("Fuel log", icon: "fuelpump", tool: .fuel)
-        }
-    }
-
-    private func toolButton(_ title: String, icon: String, tool: Tool) -> some View {
-        Button { activeTool = tool } label: {
-            Label(title, systemImage: icon)
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .padding(.horizontal, 12)
-                .panelSurface(panel, outline: outline)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(accent)
-    }
-
-    @ViewBuilder
-    private func toolView(_ tool: Tool) -> some View {
+    @ViewBuilder private func toolView(_ tool: Tool) -> some View {
         switch tool {
-        case .phone: PhoneToolsView().environmentObject(ble)
+        case .phone: PhoneToolsView()
         case .navigation: NavigationToolsView()
-        case .history: RideHistoryView().environmentObject(ble)
-        case .fuel: FuelLogView().environmentObject(ble)
+        case .stations: NavigationToolsView(destination:"Petrol station")
+        case .history: RideHistoryView()
+        case .fuel: FuelLogView()
+        case .logs: SessionList()
+        case .live:
+            Form {
+                Section("Bike telemetry") { liveGrid }
+                Section("Connection") { Text(ble.status); Text("\(ble.rxCount) packets · \(ble.lastOpcode)") }
+                Section("Audio") { Text(ble.bikeVolumeSignal); Text(ble.lastVolumeDrop) }
+                NavigationLink("Session logs") { SessionList() }
+            }.navigationTitle("Live readings")
         }
     }
-
-    private func tile(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            sectionTitle(title)
-            Text(value).font(.system(.title2, design: .monospaced).weight(.semibold))
-                .foregroundStyle(.white)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .panelSurface(panel, outline: outline)
-        .accessibilityElement(children: .combine)
+    private func sectionTitle(_ text:String) -> some View { Text(text).font(.headline) }
+    private var settings: some View {
+        NavigationView {
+            Form {
+                Section("Customize home") {
+                    Toggle("Parking",isOn:$showParking)
+                    Toggle("Riding log",isOn:$showRides)
+                    Toggle("Fuel consumption",isOn:$showFuel)
+                    Toggle("Oil reminder",isOn:$showOil)
+                }
+                Section("Engine oil · manual reminder") {
+                    TextField("Next change at (km)",text:$oil).keyboardType(.numberPad)
+                }
+                Section("Connection") {
+                    Toggle("Auto-reconnect",isOn:$ble.autoReconnect)
+                    TextField("Bike ID",text:$ble.ccuId).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    SecureField("Six-digit passkey",text:$ble.passKey).keyboardType(.numberPad)
+                }
+                Section("Diagnostics") {
+                    NavigationLink("Session logs") { SessionList().environmentObject(ble) }
+                    Button("Copy recent events") { UIPasteboard.general.string = ble.diagnosticLog }
+                    DisclosureGroup("Advanced tools") {
+                        TextField("Raw hex",text:$raw).autocorrectionDisabled()
+                        Button("Send Hex") { ble.sendRaw(raw) }.disabled(!ble.connected)
+                    }
+                    Text("R15 Link \(version)").font(.caption)
+                }
+            }.navigationTitle("Settings").toolbar { Button("Done") { showConfig = false } }
+        }.navigationViewStyle(.stack).preferredColorScheme(.light).tint(accent)
     }
-
     private var devicesList: some View {
         DisclosureGroup {
             ScrollView {
@@ -238,102 +306,11 @@ struct ContentView: View {
         .panelSurface(panel, outline: outline)
     }
 
-    private var logView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                sectionTitle("Connection log")
-                Spacer(minLength: 0)
-                Button(copiedLog ? "Copied" : "Copy Log") {
-                    UIPasteboard.general.string = ble.diagnosticLog
-                    copiedLog = true
-                }
-                .disabled(ble.log.isEmpty)
-                Button("Clear") { ble.clearLog() }
-                    .disabled(ble.log.isEmpty)
-                    .foregroundStyle(detail)
-            }
-            .font(.caption.weight(.semibold))
-            Text("\(ble.rxCount) packets · Last opcode \(ble.lastOpcode)")
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(detail)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        if ble.log.isEmpty {
-                            Text("Connection events will appear here.").foregroundStyle(detail)
-                        }
-                        ForEach(ble.log) { line in
-                            Text(line.text)
-                                .foregroundStyle(logColor(line.kind))
-                                .id(line.id)
-                        }
-                    }
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                }
-                .frame(height: 168)
-                .panelSurface(canvas, outline: outline, radius: 8)
-                .onChange(of: ble.log.last?.id) { id in
-                    copiedLog = false
-                    if let id = id { proxy.scrollTo(id, anchor: .bottom) }
-                }
-            }
-            HStack {
-                TextField("Raw hex", text: $raw)
-                    .font(.system(.caption, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder)
-                Button("Send Hex") { ble.sendRaw(raw) }
-                    .buttonStyle(.bordered)
-            }
-        }
-        .padding(14)
-        .panelSurface(panel, outline: outline)
-    }
-
-    private var settings: some View {
-        NavigationView {
-            Form {
-                Section("Yamaha credentials") {
-                    TextField("Bike ID", text: $ble.ccuId)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                    SecureField("Six-digit passkey", text: $ble.passKey)
-                        .keyboardType(.numberPad)
-                }
-                .listRowBackground(panel)
-            }
-            .navigationTitle("Settings")
-            .toolbar { Button("Done") { showConfig = false } }
-        }
-        .navigationViewStyle(.stack)
-        .preferredColorScheme(.dark)
-        .tint(accent)
-    }
-
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.system(.caption, design: .monospaced).weight(.semibold))
-            .tracking(0.6)
-            .textCase(.uppercase)
-            .foregroundStyle(detail)
-    }
-
-    private func logColor(_ kind: String) -> Color {
-        switch kind {
-        case "tx": return accent
-        case "rx": return Color(red: 0.5, green: 0.9, blue: 0.77)
-        case "er": return Color(red: 1, green: 0.55, blue: 0.52)
-        default: return detail
-        }
-    }
 }
 
 private extension View {
     func panelSurface(_ color: Color, outline: Color, radius: CGFloat = 13) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius)
-        return background(color, in: shape).overlay(shape.strokeBorder(outline))
+        return background(color, in: shape).overlay(shape.strokeBorder(outline)).shadow(color:.black.opacity(0.065),radius:6,y:3)
     }
 }

@@ -3,16 +3,20 @@ import SwiftUI
 @main
 struct R15LinkApp: App {
     @StateObject private var ble = BikeBLE()
+    @StateObject private var nav = RideNavigator()
     @StateObject private var spotify = SpotifyController()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            ContentView().environmentObject(ble).environmentObject(spotify)
+            ContentView().environmentObject(ble).environmentObject(spotify).environmentObject(nav)
                 .onAppear {
+                    nav.bike = ble
                     spotify.report = { [weak bike = ble] event in bike?.add("ev", event) }
                     spotify.setVisible(phase == .active)
                 }
                 .onChange(of: phase) { next in
+                    nav.setForeground(next == .active)
+                    ble.add("ev", next == .active ? "Foreground" : "Leaving foreground")
                     spotify.setVisible(next == .active)
                     if next == .active { ble.checkSavedBike() }
                 }
@@ -22,6 +26,7 @@ struct R15LinkApp: App {
                     if connected {
                         ble.syncTrack(spotify.current)
                         spotify.reconnect()
+                        nav.resend()
                     }
                 }
                 .onOpenURL { spotify.handle($0) }

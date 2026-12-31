@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.9.5"
-    CURRENT_PROJECT_VERSION: "14"
+    MARKETING_VERSION: "0.9.6"
+    CURRENT_PROJECT_VERSION: "15"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     PRODUCT_BUNDLE_IDENTIFIER: com.sanchit.r15link
     GENERATE_INFOPLIST_FILE: NO
@@ -33,8 +33,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: R15 Link
-        CFBundleShortVersionString: "0.9.5"
-        CFBundleVersion: "14"
+        CFBundleShortVersionString: "0.9.6"
+        CFBundleVersion: "15"
         LSApplicationQueriesSchemes: [spotify]
         CFBundleURLTypes:
           - CFBundleURLName: com.sanchit.r15link.spotify
@@ -45,6 +45,6 @@ targets:
         NSBluetoothAlwaysUsageDescription: "Connects to your Yamaha R15 M over Bluetooth to show live ride data and hold the link."
         NSBluetoothPeripheralUsageDescription: "Connects to your Yamaha R15 M over Bluetooth."
         NSAppleMusicUsageDescription: "Show the current Apple Music track and control playback from R15 Link."
-        NSLocationWhenInUseUsageDescription: "Save where you parked the bike using this iPhone’s location."
+        NSLocationWhenInUseUsageDescription: "Use your location to follow an active route and save your parking spot."
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
