@@ -28,7 +28,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var current: GuidanceFrame?
     @Published var info = "Choose a destination to start a driving route."
     @Published var active = false
-    @Published var tft = UserDefaults.standard.bool(forKey: "ride.guide") {
+    @Published var tft = (UserDefaults.standard.object(forKey: "ride.guide") as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(tft, forKey: "ride.guide")
             if tft { resend() } else if active { bike?.sendGuide(.stop) }
@@ -55,20 +55,16 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         info = "Waiting for a GPS fix…"
         switch gps.authorizationStatus {
         case .notDetermined: gps.requestWhenInUseAuthorization()
-        case .authorizedAlways, .authorizedWhenInUse: gps.startUpdatingLocation()
+        case .authorizedAlways, .authorizedWhenInUse:
+            gps.allowsBackgroundLocationUpdates = true
+            gps.showsBackgroundLocationIndicator = true
+            gps.startUpdatingLocation()
         default: stop(); info = "Allow location while using R15 Link in iPhone Settings."
         }
     }
     func setForeground(_ flag: Bool) {
         foreground = flag
-        if flag { resume() }
-        else if active {
-            gps.stopUpdatingLocation()
-            request?.cancel()
-            request = nil
-            invalidateCue()
-            info = "Guidance paused"
-        }
+        if flag && active { resume(); resend() }
     }
     func stop() {
         if active { bike?.add("ev","In-app guidance ended") }
@@ -76,6 +72,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         request?.cancel()
         request = nil
         gps.stopUpdatingLocation()
+        gps.allowsBackgroundLocationUpdates = false
         path = []
         turns = []
         destination = nil
@@ -93,16 +90,21 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         current = nil
     }
     func resend() {
-        if tft && active && foreground, let cue = current { bike?.sendGuide(cue) }
+        if tft && active, let cue = current { bike?.sendGuide(cue) }
     }
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { resume() }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if active && (manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted) {
+            stop()
+            info = "Location unavailable · route stopped"
+        } else { resume() }
+    }
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         guard active else { return }
         invalidateCue()
         info = "GPS unavailable. Waiting for a better signal."
     }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard active, foreground, let point = locations.last, point.horizontalAccuracy >= 0,
+        guard active, let point = locations.last, point.horizontalAccuracy >= 0,
               point.horizontalAccuracy <= 40, abs(point.timestamp.timeIntervalSinceNow) < 8 else { return }
         if route == nil {
             if request == nil && Date().timeIntervalSince(lastQuery) >= 12 { calculate(point) }
@@ -182,7 +184,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         errors = 0
         lastProgress = progress
         let left = max(0, end.along-progress)
-        if left < 22 && here.distance(to: end.point) < 30 { stop(); info = "Arrived"; return }
+        if left < 22 && here.distance(to: end.point) < 30 { stop(); info = "Arrived"; bike?.sendNotice(.arrival); return }
         let next = turns.first { $0.at > progress + 4 } ?? RoadTurn(at: end.along, text: "Arrive at destination")
         let cue = GuidanceFrame(instruction: next.text, metres: Int(max(0,next.at-progress).rounded()),
                                 remaining: Int(left), minutes: Int(ceil(route.expectedTravelTime * left / end.along / 60)))
@@ -248,7 +250,7 @@ struct GuidancePanel: View {
             }
             Toggle("Send turns to TFT (beta)", isOn: $nav.tft)
             if nav.tft { Text(ble.connected ? ble.guideStatus : "Waiting for bike").font(.caption) }
-            Text("Keep R15 Link open. Guidance pauses in the background. Verify TFT distance and arrows while parked. Follow road signs if instructions differ.")
+            Text("Start a route here to send turns. GPS stays active with the screen locked until guidance ends. Verify TFT distance and arrows while parked. Follow road signs if instructions differ.")
                 .font(.footnote).foregroundStyle(.secondary)
             if nav.active { Button("End guidance", role: .destructive) { nav.stop() } }
         }

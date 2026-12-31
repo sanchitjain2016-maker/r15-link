@@ -109,9 +109,10 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     }
 
     func setVisible(_ active: Bool) {
+        if active && !visible { delay = 3 }
         visible = active
         if active { reconnect() }
-        else { retry?.invalidate(); stopRemote() }
+        else { retry?.invalidate(); stopRemote(keepTitle: true) }
     }
 
     func reconnect() {
@@ -157,20 +158,20 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         retry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.reconnect()
         }
-        delay = min(delay * 2, 60)
+        delay = min(delay * 2, 15)
     }
 
-    private func stopRemote() {
+    private func stopRemote(keepTitle: Bool = false) {
         connectLimit?.invalidate()
         refreshTimer?.invalidate()
         connecting = false
-        current = nil
+        if !keepTitle { current = nil; paused = true }
         remote?.playerAPI?.delegate = nil
         remote?.delegate = nil
         remote?.disconnect()
         remote = nil
         connected = false
-        track = ""
+        if !keepTitle { track = "" }
     }
 
     func disconnect() {
@@ -263,6 +264,7 @@ struct SpotifySection: View {
     @EnvironmentObject private var spotify: SpotifyController
     @EnvironmentObject private var ble: BikeBLE
     @State private var term = ""
+    @State private var confirmDisconnect = false
     private var query: String { term.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
@@ -292,14 +294,18 @@ struct SpotifySection: View {
             }
             if spotify.linked {
                 Text("Auto-connect on - Retries while R15 Link is active.").font(.caption)
-                Button("Disconnect Spotify") { spotify.disconnect() }
+                Button("Disconnect Spotify") { confirmDisconnect = true }
+                    .confirmationDialog("Remove the saved Spotify connection?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+                        Button("Disconnect Spotify", role: .destructive) { spotify.disconnect() }
+                        Button("Cancel", role: .cancel) {}
+                    }
             }
             Toggle("Send Spotify titles to TFT (beta)", isOn: $ble.syncTFT)
             if ble.syncTFT {
                 Text("Sends title, album and artist while R15 Link is in the foreground. The bike may not display every field.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text(ble.connected ? ble.mediaStatus : "Waiting for bike").font(.caption)
-                Button("Resend current title") { ble.syncTrack(spotify.current) }
+                Button("Resend current title") { ble.syncTrack(spotify.current, playing: !spotify.paused) }
                     .disabled(!ble.connected || spotify.current == nil)
             }
             if !spotify.message.isEmpty { Text(spotify.message).font(.footnote) }

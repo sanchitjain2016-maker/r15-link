@@ -190,8 +190,8 @@ struct ContentView: View {
                     Text("R15").font(.title2.bold()).italic().foregroundColor(accent)
                 }.frame(width:68,height:68)
                 VStack(alignment:.leading,spacing:5) {
-                    Label(ble.connected ? "CONNECTED" : "DISCONNECTED",systemImage:"circle.fill")
-                        .font(.caption.bold()).foregroundColor(ble.connected ? Color(red:0.5,green:0.9,blue:0.77) : .red)
+                    Label(ble.connected ? "CONNECTED" : ble.connecting ? "CONNECTING" : "DISCONNECTED",systemImage:"circle.fill")
+                        .font(.caption.bold()).foregroundColor(ble.connected ? Color(red:0.5,green:0.9,blue:0.77) : ble.connecting ? accent : .red)
                     Text(ble.status).font(.subheadline.bold()).fixedSize(horizontal:false,vertical:true)
                     if !ble.connected, let seen = ble.lastSeen { Text("Last linked \(seen.formatted(date:.abbreviated,time:.shortened))").font(.caption).foregroundColor(detail) }
                 }
@@ -203,7 +203,7 @@ struct ContentView: View {
                 stat("Odometer",number(odo,unit:"km"))
             }
             if !ble.connected {
-                Button { ble.start() } label: { Label("Connect & Authenticate",systemImage:"bolt.fill").font(.headline).foregroundColor(.black).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.borderedProminent)
+                Button { ble.retrySavedLink() } label: { Label(ble.hasSavedBike ? "Retry saved bike" : "Connect & Authenticate",systemImage:"bolt.fill").font(.headline).foregroundColor(.black).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.borderedProminent)
                 if ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
                     Text("Accept the iPhone pairing prompt while parked. If the saved pairing is rejected repeatedly, check the bike in Bluetooth Settings.").font(.footnote)
                 }

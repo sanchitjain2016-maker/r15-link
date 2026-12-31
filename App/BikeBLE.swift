@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import AVFoundation
 import CoreBluetooth
 import Combine
@@ -31,6 +32,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     @Published var ccuId: String = "0008040003FC92"
     @Published var passKey: String = "447848"
 
+    var hasSavedBike: Bool { savedBikeID != nil }
+    var connecting: Bool { !connected && (bike != nil || central.isScanning) }
     @Published var status: String = "idle"
     @Published var connected = false
     @Published var autoReconnect = (UserDefaults.standard.object(forKey: "r15.auto") as? Bool) ?? true {
@@ -67,13 +70,32 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var routeObserver: NSObjectProtocol?
     private var scanEnd: DispatchWorkItem?
     private var queuedTrack: TFTTrack?
+    private var playing = false
+    private var lastWasPhone = false
+    private var phoneDue = false
+    private var nextRefresh = Date.distantPast
+    private var lastGuide = GuidanceFrame.stop
+    private var guideExpires = Date.distantPast
+    private var pendingNotice: MeterDisplay.Notice?
+    private var writingNotice = false
+    private var noticeCounter: UInt8 = 0
+    private var alertUntil = Date.distantPast
+    @Published private(set) var alertStatus = "No display test yet"
+    @Published var requestAlerts = UserDefaults.standard.bool(forKey: "ride.ancs") {
+        didSet { UserDefaults.standard.set(requestAlerts, forKey: "ride.ancs") }
+    }
+    private var askingANCS = false
+    private var fallbackANCS = false
+    private var displayWrites = 0
+    private var writeStarted: Date?
+    private var batteryWasEnabled = false
     private var mediaCounter: UInt8 = 0
     private var writingTrack = false
     @Published private(set) var mediaStatus = "No title sent"
     @Published var syncTFT = (UserDefaults.standard.object(forKey: "r15.tft") as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(syncTFT, forKey: "r15.tft")
-            if !syncTFT { queuedTrack = nil; mediaStatus = "Sync off" }
+            if !syncTFT { syncTrack(nil); mediaStatus = "Sync off" }
         }
     }
     private let historyKey = "r15link.rideHistory"
@@ -171,7 +193,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             journal.finish()
             if journal.failure == nil { UserDefaults.standard.set(true, forKey: "r15.import96") }
         }
-        add("ev", "R15 Link 0.9.6 launched")
+        add("ev", "R15 Link 0.9.7 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
@@ -194,10 +216,29 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard connected else { return }
         let session = AVAudioSession.sharedInstance()
         readOutput(session.outputVolume, source: "sample")
+        let now = Date()
+        if let started = writeStarted, now.timeIntervalSince(started) > 10 {
+            fail("TFT write stalled for 10 seconds", retryable: autoReconnect)
+            return
+        }
+        if now >= guideExpires && lastGuide != .stop {
+            lastGuide = .stop
+            pendingGuide = .stop
+        }
+        if alertUntil != .distantPast && now >= alertUntil {
+            alertUntil = .distantPast
+            phoneDue = true
+        }
+        if now >= nextRefresh {
+            nextRefresh = now.addingTimeInterval(2)
+            phoneDue = true
+            pendingGuide = lastGuide
+        }
+        flushTrack()
         if Date().timeIntervalSince(lastPulse) >= 15 {
             lastPulse = Date()
             let ports = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-            add("ev", "Snapshot: packets=\(rxCount), km/h=\(telemetry.speed ?? -1), rpm=\(telemetry.rpm ?? -1), output=\(ports), iOS reading=\(Int(session.outputVolume * 100))%, \(telemetryStream.audioContext())")
+            add("ev", "Snapshot: TFT writes=\(displayWrites), ANCS=\(notificationSharing), packets=\(rxCount), km/h=\(telemetry.speed ?? -1), rpm=\(telemetry.rpm ?? -1), output=\(ports), iOS reading=\(Int(session.outputVolume * 100))%, \(telemetryStream.audioContext())")
         }
         switch watch.check(ProcessInfo.processInfo.systemUptime) {
         case 1: add("er", "No bike data for 10 seconds")
@@ -233,17 +274,54 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func requestConnection(_ p: CBPeripheral) {
-        if #available(iOS 17.0, *), autoReconnect, wantsConnection {
-            central.connect(p, options: [CBConnectPeripheralOptionEnableAutoReconnect: true])
-        } else {
-            central.connect(p, options: nil)
+        // Use one reconnect owner. Do not leave an iOS auto-reconnect running
+        // underneath the saved-device watchdog and explicit manual retries.
+        askingANCS = requestAlerts && !fallbackANCS && p.identifier == savedBikeID && !p.ancsAuthorized
+        let options: [String: Any] = askingANCS ? [CBConnectPeripheralOptionRequiresANCS: true] : [:]
+        central.connect(p, options: options)
+        if askingANCS { add("ev", "Requesting iOS notification sharing on saved bike") }
+    }
+
+    func retrySavedLink() {
+        guard !connected, central.state == .poweredOn, let id = savedBikeID,
+              let saved = central.retrievePeripherals(withIdentifiers: [id]).first else { start(); return }
+        if let active = bike, active.state == .connected {
+            if waitingForBike { discover(active) }
+            return
         }
+        pausedForBurst = false
+        fallbackANCS = false
+        wantsConnection = true
+        restartUsed = false
+        attempts = 0
+        recovery.reset()
+        encryptionRecovery = .none
+        retry?.cancel()
+        deadline?.cancel()
+        clearLink()
+        add("ev","Retry requested using existing iOS pairing")
+        scheduleSaved(saved, delay: 0.8, userInitiated: true)
+    }
+
+    private func scheduleSaved(_ p: CBPeripheral, delay: Double, userInitiated: Bool = false) {
+        retry?.cancel()
+        status = "Retrying saved bike"
+        let task = DispatchWorkItem { [weak self] in
+            guard let self = self, self.bike == nil, self.wantsConnection,
+                  userInitiated || self.autoReconnect, self.central.state == .poweredOn else { return }
+            self.waitForBike(p)
+            self.checkSavedBike()
+        }
+        retry = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
     func checkSavedBike() {
         guard waitingForBike, wantsConnection, let p = bike, central.state == .poweredOn else { return }
         if p.state == .connected { discover(p); return }
-        if p.state == .disconnected { requestConnection(p) }
+        if p.state == .disconnected, let start = pendingStarted, Date().timeIntervalSince(start) > 1 {
+            requestConnection(p)
+        }
         guard !central.isScanning else { return }
         status = "Looking for the saved bike nearby"
         add("ev", "Checking for fresh bike advertisements while reconnect remains pending")
@@ -323,6 +401,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func connectTo(_ p: CBPeripheral) {
+        if p.identifier == savedBikeID, bike?.identifier == p.identifier, !connected {
+            retrySavedLink()
+            return
+        }
         if waitingForBike && p.identifier != bike?.identifier && found.contains(where: { $0.id == p.identifier && $0.name.uppercased() == expectedName }) {
             clearLink()
         }
@@ -375,22 +457,35 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             discover(p)
         } else {
             requestConnection(p)
-            setDeadline(seconds: 12) { $0.fail("Bluetooth connection timed out") }
+            setDeadline(seconds: 12) { manager in
+                if manager.askingANCS { manager.fallbackANCS = true }
+                manager.fail("Bluetooth connection timed out")
+            }
         }
     }
 
     private func observeNearby(_ p: CBPeripheral) {
-        guard nearbyTimeout == nil, !restartUsed, autoReconnect else { return }
+        guard nearbyTimeout == nil, autoReconnect else { return }
         let task = DispatchWorkItem { [weak self, weak p] in
             guard let self = self, let p = p, self.bike === p, self.waitingForBike,
                   self.autoReconnect, self.wantsConnection, self.central.state == .poweredOn else { return }
             if p.state == .connected { self.discover(p); return }
+            if self.restartUsed {
+                self.nearbyTimeout = nil
+                self.status = "Bike nearby · tap Retry saved bike"
+                self.add("er","Saved bike still pending after one retry")
+                return
+            }
             self.restartUsed = true
             self.add("ev", "Nearby saved connection stalled. Restarting discovery once")
-            self.fail("Saved bike connection stalled")
+            if self.askingANCS { self.fallbackANCS = true }
+            self.deadline?.cancel()
+            self.clearLink()
+            self.attempts = 1
+            self.scheduleSaved(p, delay: 1)
         }
         nearbyTimeout = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: task)
     }
 
     private func discover(_ p: CBPeripheral) {
@@ -424,6 +519,19 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private func clearLink(keepPending: Bool = false) {
         nearbyTimeout?.cancel()
         nearbyTimeout = nil
+        if connected && !batteryWasEnabled { UIDevice.current.isBatteryMonitoringEnabled = false }
+        writeStarted = nil
+        displayWrites = 0
+        lastWasPhone = false
+        nextRefresh = .distantPast
+        playing = false
+        phoneDue = false
+        lastGuide = .stop
+        guideExpires = .distantPast
+        pendingNotice = nil
+        alertUntil = .distantPast
+        writingNotice = false
+        alertStatus = "No display test yet"
         monitor?.invalidate()
         monitor = nil
         lastOutput = nil
@@ -489,6 +597,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             guard let self = self, self.bike == nil, self.wantsConnection, self.autoReconnect,
                   self.central.state == .poweredOn, !self.central.isScanning else { return }
             self.waitForBike(p)
+            self.checkSavedBike()
         }
         retry = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: task)
@@ -503,6 +612,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         lastFailure = reason
         status = reason
         guard retryable, autoReconnect, wantsConnection, central.state == .poweredOn else { return }
+        if attempts == 1, let id = savedBikeID,
+           let saved = central.retrievePeripherals(withIdentifiers: [id]).first {
+            scheduleSaved(saved, delay: 1.5)
+            attempts = 2
+            return
+        }
         let delay = attempts >= 3 ? 4 : Double(max(1, attempts) * 2)
         status = attempts >= 3 ? "retry limit reached — checking nearby devices" : "retrying in \(Int(delay))s"
         add("ev", status)
@@ -605,6 +720,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             restartUsed = false
             routeWarning = ""
             lastVolumeDrop = "None observed this session"
+            batteryWasEnabled = UIDevice.current.isBatteryMonitoringEnabled
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            add("ev", "Starting phone, playback and navigation status. ANCS authorized: \(notificationSharing)")
             lastPulse = .distantPast
             watch.received(ProcessInfo.processInfo.systemUptime)
             monitor?.invalidate()
@@ -626,36 +744,61 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         ) { _ in }
     }
 
-    func syncTrack(_ track: TFTTrack?) {
-        queuedTrack = syncTFT && connected ? track : nil
+    func syncTrack(_ track: TFTTrack?, playing: Bool = false) {
+        guard connected else { return }
+        queuedTrack = syncTFT ? track : nil
+        self.playing = playing && queuedTrack != nil
+        phoneDue = true
+        pendingGuide = lastGuide
         flushTrack()
     }
 
     func sendGuide(_ guide: GuidanceFrame) {
         guard connected else { guideStatus = "Waiting for bike"; return }
+        lastGuide = guide
+        guideExpires = Date().addingTimeInterval(12)
         pendingGuide = guide
         flushTrack()
     }
 
+    func sendNotice(_ notice: MeterDisplay.Notice) {
+        guard connected, !writingNotice, pendingNotice == nil else { return }
+        if notice == .arrival && !requestAlerts { return }
+        if notice == .test && telemetry.speed != 0 { return }
+        pendingNotice = notice
+        alertStatus = "Queued for TFT"
+        flushTrack()
+    }
+
+    // Serialize whole messages, including when the negotiated MTU splits a frame.
     private func flushTrack() {
-        if let guide = pendingGuide, connected, let p = bike, p.identifier == savedBikeID,
-           p.state == .connected, let c = rxChar, !waitingForAuth, !writeInFlight, pendingWrite.isEmpty {
+        guard connected, let p = bike, p.identifier == savedBikeID,
+              p.state == .connected, let c = rxChar, !waitingForAuth,
+              !writeInFlight, pendingWrite.isEmpty, writeStarted == nil else { return }
+        if let notice = pendingNotice {
+            pendingNotice = nil
+            noticeCounter &+= 1
+            pendingWrite = MeterDisplay.notice(notice, counter: noticeCounter)
+            writingNotice = true
+        } else if phoneDue && (!lastWasPhone || pendingGuide == nil) {
+            lastWasPhone = true
+            phoneDue = false
+            let headset = AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+                [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains($0.portType)
+            }
+            let level = Int((UIDevice.current.batteryLevel * 100).rounded())
+            pendingWrite = MeterDisplay.phone(counter: mediaCounter, date: Date(), battery: level,
+                headset: headset, track: queuedTrack, alert: alertUntil > Date())
+            mediaCounter &+= 1
+            writingTrack = true
+        } else if let guide = pendingGuide {
+            lastWasPhone = false
             pendingGuide = nil
-            pendingWrite = guide.data(guideCounter)
+            pendingWrite = guide.data(guideCounter, playing: playing)
             guideCounter &+= 1
             writingGuide = true
-            guideStatus = "Sending guidance"
-            sendNextChunk(to: p, on: c)
-            return
-        }
-        guard syncTFT, connected, let track = queuedTrack, let p = bike,
-              p.identifier == savedBikeID, p.state == .connected, let c = rxChar,
-              !waitingForAuth, !writeInFlight, pendingWrite.isEmpty else { return }
-        queuedTrack = nil
-        pendingWrite = track.frame(counter: mediaCounter)
-        mediaCounter &+= 1
-        writingTrack = true
-        mediaStatus = "Sending track…"
+        } else { return }
+        writeStarted = Date()
         sendNextChunk(to: p, on: c)
     }
 
@@ -678,18 +821,30 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             pendingWrite.removeFirst(count)
             writeInFlight = type == .withResponse
             p.writeValue(chunk, for: c, type: type)
-            add("tx", "Yamaha UART write (\(count) bytes)")
+            if writeStarted == nil { add("tx", "Yamaha UART write (\(count) bytes)") }
         }
         if !writeInFlight, pendingWrite.isEmpty, connected {
+            if writeStarted != nil {
+                displayWrites += 1
+                writeStarted = nil
+                if displayWrites <= 2 { add("ev", writingTrack ? "Phone status write completed" : "Guidance and playback write completed") }
+            }
+            if writingNotice {
+                writingNotice = false
+                alertStatus = "Alert written · display unconfirmed"
+                alertUntil = Date().addingTimeInterval(4)
+                phoneDue = true
+                add("ev","R15 notification write completed")
+            }
             if writingGuide {
                 writingGuide = false
-                guideStatus = "Sent to bike · display unconfirmed"
-                add("ev", "Navigation display write completed")
+                let state = lastGuide == .stop ? "Waiting for route" : "Turn written · display unconfirmed"
+                if guideStatus != state { guideStatus = state }
             }
             if writingTrack {
                 writingTrack = false
-                mediaStatus = "Sent via Bluetooth · check TFT"
-                add("ev", "TFT track fields sent. Display unconfirmed")
+                let state = !syncTFT ? "Sync off" : queuedTrack == nil ? "Waiting for track" : "Title written · display unconfirmed"
+                if mediaStatus != state { mediaStatus = state }
             }
             flushTrack()
         }
@@ -715,6 +870,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if c.state == .poweredOn {
             if let restored = bike {
                 waitForBike(restored)
+                checkSavedBike()
             } else if autoReconnect && !pausedForBurst {
                 wantsConnection = true
                 if !waitForSavedBike() { start() } else { checkSavedBike() }
@@ -778,6 +934,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     func centralManager(_ c: CBCentralManager, didUpdateANCSAuthorizationFor p: CBPeripheral) {
         guard bike === p else { return }
         notificationSharing = p.ancsAuthorized
+        add("ev","Notification sharing changed: \(notificationSharing)")
     }
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral,
                         timestamp: CFAbsoluteTime, isReconnecting: Bool, error: Error?) {
@@ -805,6 +962,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard bike === p else { return }
+        if askingANCS && linkOpenedAt == nil { fallbackANCS = true }
         if pairingWasRemoved(error) {
             fail("bike removed the saved Bluetooth pairing" + connectionError(error), retryable: false)
             return
@@ -843,6 +1001,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         guard bike === p else { return }
+        if askingANCS && linkOpenedAt == nil { fallbackANCS = true }
         if pairingWasRemoved(error) {
             fail("bike removed the saved Bluetooth pairing" + connectionError(error), retryable: false)
             return
@@ -921,6 +1080,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                 guard manager.central.state == .poweredOn, manager.wantsConnection,
                       manager.autoReconnect, manager.bike == nil else { return }
                 manager.waitForBike(p)
+                manager.checkSavedBike()
             }
         } else {
             let reason = authentication ? "Bluetooth pairing rejected (5)" : "Bluetooth encryption required (15)"
@@ -946,6 +1106,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         encryptionRecovery = .none
         linkReadyAt = Date()
         notificationSharing = p.ancsAuthorized
+        askingANCS = false
         UserDefaults.standard.set(p.identifier.uuidString, forKey: savedBikeKey)
         status = "Bluetooth ready — authenticating"
         add("ev", "bike notifications enabled")
@@ -1029,6 +1190,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         retryRegistrationAfterWrite = false
         if let error = error {
             pendingWrite.removeAll()
+            writeStarted = nil
+            if writingNotice { writingNotice = false; alertStatus = "Alert transfer failed" }
             if writingGuide { writingGuide = false; guideStatus = "Display transfer failed" }
             if writingTrack { writingTrack = false; mediaStatus = "Transfer failed — retry" }
             let reason = "Yamaha UART write failed" + connectionError(error)

@@ -23,7 +23,7 @@ struct GuidanceFrame: Equatable {
         if bounded < 1000 { return (UInt16(bounded * 10), 0) }
         return (UInt16(bounded / 100), 1)
     }
-    func data(_ counter: UInt8) -> Data {
+    func data(_ counter: UInt8, playing: Bool = false) -> Data {
         let (next, unit) = distance(metres)
         let (total, destUnit) = distance(remaining)
         let eta = UInt16(min(4094, max(0, minutes))) << 4 | (UInt16(destUnit) << 2)
@@ -33,7 +33,7 @@ struct GuidanceFrame: Equatable {
         b += [255, 0, 0, unit << 6, 5, 0x93, 8]
         b += pair(eta)
         b += pair(total)
-        b += [0,0,0,0, 5,0x94,8, 0xfc,0xff,0,0xfe,0x55,0x55,0x55,0x55, 5,0x95,61,0]
+        b += [0,0,0,0, 5,0x94,8, playing ? 0xfd : 0xfc,0xff,0,0xfe,0x55,0x55,0x55,0x55, 5,0x95,61,0]
         var field = [UInt8]()
         for char in instruction {
             let units = String(char).utf16

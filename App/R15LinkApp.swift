@@ -15,16 +15,18 @@ struct R15LinkApp: App {
                     spotify.setVisible(phase == .active)
                 }
                 .onChange(of: phase) { next in
+                    guard next != .inactive else { return }
                     nav.setForeground(next == .active)
                     ble.add("ev", next == .active ? "Foreground" : "Leaving foreground")
                     spotify.setVisible(next == .active)
                     if next == .active { ble.checkSavedBike() }
                 }
-                .onChange(of: spotify.current) { ble.syncTrack($0) }
-                .onChange(of: ble.syncTFT) { _ in ble.syncTrack(spotify.current) }
+                .onChange(of: spotify.current) { ble.syncTrack($0, playing: !spotify.paused) }
+                .onChange(of: spotify.paused) { ble.syncTrack(spotify.current, playing: !$0) }
+                .onChange(of: ble.syncTFT) { _ in ble.syncTrack(spotify.current, playing: !spotify.paused) }
                 .onChange(of: ble.connected) { connected in
                     if connected {
-                        ble.syncTrack(spotify.current)
+                        ble.syncTrack(spotify.current, playing: !spotify.paused)
                         spotify.reconnect()
                         nav.resend()
                     }

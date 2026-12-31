@@ -100,6 +100,12 @@ struct PhoneToolsView: View {
                 .disabled(number.filter { $0.isASCII && $0.isNumber }.isEmpty)
             }
             Section("Notifications") {
+                Toggle("Request iPhone alerts on next bike connection", isOn: $ble.requestAlerts)
+                Text("Allow sharing only with your bike. Other apps’ alerts require the bike to support Apple notification sharing. Turn off sharing in iPhone Bluetooth settings to revoke it.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Send R15 Link test alert while parked") { ble.sendNotice(.test) }
+                    .disabled(!ble.connected || ble.telemetry.speed != 0)
+                Text(ble.alertStatus).font(.caption)
                 LabeledContentRow(title: "Bike notification sharing",
                                   value: ble.connected ? (ble.notificationSharing ? "Authorized" : "Not authorized") : "Bike disconnected")
                 if ble.connected && !ble.notificationSharing {
