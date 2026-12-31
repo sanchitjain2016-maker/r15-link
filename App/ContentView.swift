@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 import MapKit
+import PhotosUI
+
+extension Color {
+    static let batGold = Color(red:0.96, green:0.79, blue:0.32)
+}
 
 struct ContentView: View {
     @EnvironmentObject var ble: BikeBLE
@@ -22,27 +27,20 @@ struct ContentView: View {
         case phone, navigation, history, fuel, logs, stations, live
         var id: String { rawValue }
     }
-    private let ink = Color(red:0.045,green:0.18,blue:0.46)
-    private let accent = Color(red:0.06,green:0.28,blue:0.73)
-    private let canvas = Color(red:0.94,green:0.95,blue:0.975)
-    private let panel = Color.white
-    private let detail = Color(red:0.3,green:0.37,blue:0.49)
-    private let outline = Color.black.opacity(0.06)
+    private let accent = Color.batGold
+    private let canvas = Color(white: 0.035)
+    private let panel = Color(white: 0.085)
+    private let detail = Color.white.opacity(0.67)
+    private let outline = Color.white.opacity(0.10)
     private var odo: Double? { (ble.telemetry.odometer ?? 0) > 0 ? ble.telemetry.odometer : ble.lastOdo }
     private var version: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "" }
     var body: some View {
         VStack(spacing:0) {
-            HStack {
-                Button { showConfig = true } label: { Image(systemName:"line.3.horizontal").frame(width:44,height:44) }.accessibilityLabel("Settings")
-                Spacer()
-                Text("R15  LINK").font(.title3.bold()).italic().tracking(2)
-                Spacer()
-                Button { activeTool = .live } label: { Image(systemName:"speedometer").frame(width:44,height:44) }.accessibilityLabel("Live readings")
-            }.font(.title2).padding(.horizontal,10).padding(.bottom,5).foregroundColor(.white).background(ink)
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing:14) {
-                        connection.id("top")
+                        header.padding(.horizontal,-16).padding(.top,-16).id("top")
+                        connection
                         if !ble.connected && !ble.found.isEmpty { devicesList }
                         if let cue = nav.current {
                             card("Next turn","arrow.triangle.turn.up.right.diamond.fill",.navigation) {
@@ -76,7 +74,7 @@ struct ContentView: View {
                         card("Session logs","doc.text.fill",.logs) {
                             Text(ble.journal.failure ?? "Saved automatically · Open to review or share").font(.subheadline)
                         }
-                        Button("Customize home") { showConfig = true }.buttonStyle(.borderedProminent).controlSize(.large)
+                        Button("Customize home") { showConfig = true }.buttonStyle(.borderedProminent).foregroundColor(.black).controlSize(.large)
                         Text("R15 Link   /   v\(version)").font(.caption).foregroundColor(detail)
                     }.padding(16).frame(maxWidth:600).frame(maxWidth:.infinity)
                 }
@@ -86,10 +84,11 @@ struct ContentView: View {
                     Button { activeTool = .navigation } label: { dock("Route","location.fill") }
                     Button { activeTool = .history } label: { dock("Rides","flag.fill") }
                     Button { activeTool = .logs } label: { dock("Logs","doc.text.fill") }
-                }.foregroundColor(.white).padding(.vertical,9).background(ink)
+                }.foregroundColor(accent).padding(.vertical,9).background(Color.black)
+                    .overlay(alignment:.top) { Rectangle().fill(accent.opacity(0.32)).frame(height:1) }
             }
         }
-        .background(canvas).foregroundColor(ink).preferredColorScheme(.light).tint(accent)
+        .background(canvas.ignoresSafeArea()).foregroundColor(.white).preferredColorScheme(.dark).tint(accent)
         .onAppear { if since == 0 && ble.connected { since = Date().timeIntervalSince1970 } }
         .onChange(of:ble.connected) { value in if value && since == 0 { since = Date().timeIntervalSince1970 } }
         .sheet(isPresented:$showConfig) { settings }
@@ -97,8 +96,58 @@ struct ContentView: View {
             NavigationView {
                 toolView(tool).toolbar { Button("Done") { activeTool = nil } }
             }.navigationViewStyle(.stack).environmentObject(parking).environmentObject(nav)
-                .environmentObject(spotify).environmentObject(ble).tint(accent).preferredColorScheme(.light)
+                .environmentObject(spotify).environmentObject(ble).tint(accent).preferredColorScheme(.dark)
         }
+    }
+
+    private var header: some View {
+        Color.black
+            .frame(height: 196)
+            .overlay {
+                GeometryReader { geometry in
+                    Image("BatSignal")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                }
+                .accessibilityHidden(true)
+            }
+            .overlay {
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.82), location: 0),
+                    .init(color: .clear, location: 0.43),
+                    .init(color: .clear, location: 0.59),
+                    .init(color: canvas, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .top) {
+                HStack {
+                    RiderPhoto()
+                    Text("R15 LINK").lineLimit(1).minimumScaleFactor(0.65)
+                        .font(.system(.title2, design: .monospaced).weight(.black))
+                        .tracking(2)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 12)
+                    Button { activeTool = .live } label: {
+                        Image(systemName: "speedometer").font(.title3.bold()).foregroundColor(accent)
+                            .frame(width:44,height:44).background(.black.opacity(0.68), in:RoundedRectangle(cornerRadius:8))
+                            .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(outline))
+                    }.accessibilityLabel("Live readings")
+                    Button { showConfig = true } label: {
+                        Image(systemName: "gearshape")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(outline))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Settings")
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+            }
     }
 
     private func dock(_ title:String,_ icon:String) -> some View {
@@ -117,7 +166,7 @@ struct ContentView: View {
         VStack(alignment:.leading,spacing:12) {
             Button { if let tool = tool { activeTool = tool } else { showConfig = true } } label: {
                 HStack {
-                    Label(title,systemImage:icon).font(.headline)
+                    Label(title,systemImage:icon).font(.system(.headline,design:.monospaced).bold()).foregroundColor(accent)
                     Spacer()
                     Image(systemName:"chevron.right").font(.caption.bold()).foregroundColor(detail)
                 }.contentShape(Rectangle())
@@ -138,11 +187,11 @@ struct ContentView: View {
                 ZStack {
                     Circle().fill(canvas)
                     Circle().stroke(accent.opacity(0.2),lineWidth:5).padding(5)
-                    Text("R15").font(.title2.bold()).italic()
+                    Text("R15").font(.title2.bold()).italic().foregroundColor(accent)
                 }.frame(width:68,height:68)
                 VStack(alignment:.leading,spacing:5) {
                     Label(ble.connected ? "CONNECTED" : "DISCONNECTED",systemImage:"circle.fill")
-                        .font(.caption.bold()).foregroundColor(ble.connected ? Color(red:0,green:0.44,blue:0.3) : .red)
+                        .font(.caption.bold()).foregroundColor(ble.connected ? Color(red:0.5,green:0.9,blue:0.77) : .red)
                     Text(ble.status).font(.subheadline.bold()).fixedSize(horizontal:false,vertical:true)
                     if !ble.connected, let seen = ble.lastSeen { Text("Last linked \(seen.formatted(date:.abbreviated,time:.shortened))").font(.caption).foregroundColor(detail) }
                 }
@@ -154,7 +203,7 @@ struct ContentView: View {
                 stat("Odometer",number(odo,unit:"km"))
             }
             if !ble.connected {
-                Button { ble.start() } label: { Label("Connect bike",systemImage:"bolt.fill").frame(maxWidth:.infinity,minHeight:32) }.buttonStyle(.borderedProminent)
+                Button { ble.start() } label: { Label("Connect & Authenticate",systemImage:"bolt.fill").font(.headline).foregroundColor(.black).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.borderedProminent)
                 if ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
                     Text("Accept the iPhone pairing prompt while parked. If the saved pairing is rejected repeatedly, check the bike in Bluetooth Settings.").font(.footnote)
                 }
@@ -170,8 +219,8 @@ struct ContentView: View {
     }
     private func stat(_ label:String,_ value:String) -> some View {
         VStack(spacing:4) {
-            Text(label).font(.caption).foregroundColor(detail)
-            Text(value).font(.system(.title3,design:.rounded).bold()).monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
+            Text(label.uppercased()).font(.system(.caption,design:.monospaced).weight(.semibold)).tracking(0.6).foregroundColor(detail)
+            Text(value).font(.system(.title3,design:.monospaced).bold()).monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
         }.frame(maxWidth:.infinity)
     }
     private var liveGrid: some View {
@@ -272,7 +321,7 @@ struct ContentView: View {
                     Text("R15 Link \(version)").font(.caption)
                 }
             }.navigationTitle("Settings").toolbar { Button("Done") { showConfig = false } }
-        }.navigationViewStyle(.stack).preferredColorScheme(.light).tint(accent)
+        }.navigationViewStyle(.stack).preferredColorScheme(.dark).tint(accent)
     }
     private var devicesList: some View {
         DisclosureGroup {
@@ -312,5 +361,91 @@ private extension View {
     func panelSurface(_ color: Color, outline: Color, radius: CGFloat = 13) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius)
         return background(color, in: shape).overlay(shape.strokeBorder(outline)).shadow(color:.black.opacity(0.065),radius:6,y:3)
+    }
+}
+
+private struct RiderPhoto: View {
+    @AppStorage("ride.profilePhoto") private var data = Data()
+    @State private var picking = false
+    @State private var failed = false
+
+    var body: some View {
+        Menu {
+            Button { picking = true } label: {
+                Label(data.isEmpty ? "Add photo" : "Change photo", systemImage: "photo")
+            }
+            if !data.isEmpty {
+                Button(role: .destructive) { data = Data() } label: {
+                    Label("Remove photo", systemImage: "trash")
+                }
+            }
+        } label: {
+            Group {
+                if let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "person.crop.circle.badge.plus").font(.title2)
+                        .foregroundColor(.batGold)
+                }
+            }
+            .frame(width: 44, height: 44).background(Color.black).clipShape(Circle())
+            .overlay(Circle().strokeBorder(Color.batGold, lineWidth: 1.5))
+        }
+        .accessibilityLabel("Rider photo")
+        .sheet(isPresented: $picking) {
+            RiderPicker { result in
+                picking = false
+                switch result {
+                case .success(let bytes): if let bytes = bytes { data = bytes }
+                case .failure: failed = true
+                }
+            }
+        }
+        .alert("Unable to load photo", isPresented: $failed) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Try another photo or download it to your iPhone first.") }
+    }
+}
+
+private struct RiderPicker: UIViewControllerRepresentable {
+    let finish: (Result<Data?, Error>) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let finish: (Result<Data?, Error>) -> Void
+        init(_ finish: @escaping (Result<Data?, Error>) -> Void) { self.finish = finish }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard let provider = results.first?.itemProvider else { finish(.success(nil)); return }
+            provider.loadObject(ofClass: UIImage.self) { object, error in
+                DispatchQueue.main.async {
+                    guard let image = object as? UIImage, image.size.width > 0, image.size.height > 0 else {
+                        self.finish(.failure(error ?? CocoaError(.fileReadCorruptFile)))
+                        return
+                    }
+                    let side: CGFloat = 384
+                    let factor = side / min(image.size.width, image.size.height)
+                    let width = image.size.width * factor, height = image.size.height * factor
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 1
+                    format.opaque = true
+                    let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+                    let bytes = renderer.jpegData(withCompressionQuality: 0.85) { _ in
+                        image.draw(in: CGRect(x: (side-width)/2, y: (side-height)/2, width: width, height: height))
+                    }
+                    self.finish(.success(bytes))
+                }
+            }
+        }
     }
 }

@@ -283,7 +283,7 @@ struct NavigationToolsView: View {
                             if let address = item.placemark.title {
                                 Text(address).font(.caption).foregroundStyle(.secondary)
                             }
-                            Text("Start route").font(.caption.bold()).foregroundColor(.blue)
+                            Text("Start route").font(.caption.bold()).foregroundColor(.batGold)
                         }
                         }.buttonStyle(.borderless)
                         Spacer()

@@ -207,7 +207,7 @@ struct RouteMap: UIViewRepresentable {
         var shown: MKRoute?
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             let line = MKPolylineRenderer(overlay: overlay)
-            line.strokeColor = .systemBlue
+            line.strokeColor = UIColor(Color.batGold)
             line.lineWidth = 5
             return line
         }
@@ -215,6 +215,7 @@ struct RouteMap: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
+        map.overrideUserInterfaceStyle = .dark
         map.delegate = context.coordinator
         map.showsUserLocation = true
         return map
@@ -234,7 +235,7 @@ struct GuidancePanel: View {
     var body: some View {
         Section("Driving guidance") {
             if let cue = nav.current {
-                Text("\(cue.metres) m").font(.title.bold()).foregroundColor(.blue)
+                Text("\(cue.metres) m").font(.title.bold()).foregroundColor(.batGold)
                 Text(cue.instruction).font(.headline)
                 Text(String(format: "%.1f km remaining · about %d min",Double(cue.remaining)/1000, cue.minutes))
             }

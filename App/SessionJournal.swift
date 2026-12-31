@@ -24,7 +24,7 @@ final class SessionJournal {
                 try? dir.setResourceValues(values)
                 let name = stamp.replacingOccurrences(of: ":", with: "-")
                 let file = folder.appendingPathComponent("R15-\(name)-\(UUID().uuidString.prefix(6)).txt")
-                try Data("R15 Link 0.9.6 | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
+                try Data("R15 Link 0.9.6 (16) | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
                 current = file
             }
             guard let file = current else { return }
