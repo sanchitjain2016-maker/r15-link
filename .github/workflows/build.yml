@@ -2,17 +2,35 @@ name: Build unsigned IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, r15link-v0.9.8 ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: macos-latest
+    timeout-minutes: 14
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check for automatic audio changes
+        run: |
+          if grep -En 'MPVolumeView|setVolume|adjustVolume|duckOthers|\.setCategory\(|\.setActive\(|\.volume[[:space:]]*=|\.sound[[:space:]]*=' App/*.swift; then
+            echo "Review unexpected volume or audio session changes."
+            exit 1
+          fi
+          if grep -En 'playerAPI|MPMusicPlayerController|\.play\(|\.pause\(|\.resume\(' App/BikeBLE.swift App/RideTelemetry.swift; then
+            echo "Keep playback independent of bike telemetry."
+            exit 1
+          fi
+      - name: Verify SCCU authentication and ride data
+        run: |
+          export TMPDIR="${RUNNER_TEMP}"
+          swiftc App/MapDestination.swift App/SessionJournal.swift App/GuidanceFrame.swift App/ConnectionRecovery.swift App/SccuAuthentication.swift App/RideTelemetry.swift Tests/SccuAuthentication/main.swift -o "$TMPDIR/r15-auth-test"
+          "$TMPDIR/r15-auth-test"
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen || brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
