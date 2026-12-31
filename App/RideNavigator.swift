@@ -11,6 +11,17 @@ struct RoadTurn: Identifiable {
     let text: String
 }
 
+final class RiderRoute {
+    let polyline: MKPolyline
+    let expectedTravelTime: Double
+    let signals: [RoadPoint]
+    init(_ line: MKPolyline, _ time:Double, _ lights:[RoadPoint]) {
+        polyline=line
+        expectedTravelTime=time
+        signals=lights
+    }
+}
+
 final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let gps = CLLocationManager()
     private var request: MKDirections?
@@ -23,7 +34,36 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
     private var expiry: Timer?
     private var foreground = true
     weak var bike: BikeBLE?
-    @Published var route: MKRoute?
+    @Published var route: RiderRoute?
+    @Published var signal: SignalAhead?
+    @Published var trafficText = ""
+    @Published var offline = (UserDefaults.standard.object(forKey:"ride.ncr") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(offline,forKey:"ride.ncr") }
+    }
+    @Published var spoken = UserDefaults.standard.bool(forKey:"ride.spoken") {
+        didSet { UserDefaults.standard.set(spoken,forKey:"ride.spoken"); voice.reset() }
+    }
+    @Published var traffic = UserDefaults.standard.bool(forKey:"ride.traffic") {
+        didSet {
+            UserDefaults.standard.set(traffic,forKey:"ride.traffic")
+            if !traffic { clearTraffic() }
+        }
+    }
+    private let voice = RideVoice()
+    private let ahead = AheadTraffic()
+    private var trafficNotice:String?
+    private var trafficExpiry=Date.distantPast
+    private var trafficLimit=0.0
+    private var generation=UUID()
+    private var routing:Task<Void,Never>?
+    @Published var rider: CLLocationCoordinate2D?
+    private func clearTraffic() {
+        ahead.stop()
+        trafficText=""
+        trafficNotice=nil
+        trafficExpiry = .distantPast
+    }
+    func previewVoice() { voice.reset(); voice.say("R15 Link. Voice guidance is on.",key:"preview") }
     @Published var turns = [RoadTurn]()
     @Published var current: GuidanceFrame?
     @Published var info = "Choose a destination to start a driving route."
@@ -46,6 +86,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         stop()
         destination = target
         active = true
+        info = "Waiting for GPS…"
         bike?.navigating = true
         bike?.add("ev","In-app driving guidance requested")
         resume()
@@ -64,9 +105,14 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
     }
     func setForeground(_ flag: Bool) {
         foreground = flag
-        if flag && active { resume(); resend() }
+        if flag && active { if current == nil { resume() }; resend() }
     }
     func stop() {
+        generation=UUID()
+        routing?.cancel()
+        routing=nil
+        voice.reset()
+        rider=nil
         if active { bike?.add("ev","In-app guidance ended") }
         invalidateCue()
         request?.cancel()
@@ -85,7 +131,10 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         info = "Guidance ended"
     }
     private func invalidateCue() {
+        voice.reset()
         expiry?.invalidate()
+        signal=nil
+        clearTraffic()
         if current != nil && tft { bike?.sendGuide(.stop) }
         current = nil
     }
@@ -107,7 +156,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         guard active, let point = locations.last, point.horizontalAccuracy >= 0,
               point.horizontalAccuracy <= 40, abs(point.timestamp.timeIntervalSinceNow) < 8 else { return }
         if route == nil {
-            if request == nil && Date().timeIntervalSince(lastQuery) >= 12 { calculate(point) }
+            if request == nil && routing == nil && Date().timeIntervalSince(lastQuery) >= 12 { calculate(point) }
             return
         }
         follow(point)
@@ -118,6 +167,21 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         route = nil
         turns = []
         lastQuery = Date()
+        voice.reset()
+        generation=UUID()
+        if offline {
+            let token=generation
+            let a=NCRPoint(location.coordinate.latitude,location.coordinate.longitude)
+            let c=destination.placemark.coordinate
+            let b=NCRPoint(c.latitude,c.longitude)
+            info="Finding a Delhi NCR route on this iPhone…"
+            routing=Task.detached(priority:.userInitiated) { [weak self] in
+                let plan=NCRRoads.shared?.route(a,b)
+                guard !Task.isCancelled else { return }
+                await self?.accept(plan,token:token)
+            }
+            return
+        }
         let config = MKDirections.Request()
         config.source = MKMapItem(placemark: MKPlacemark(coordinate: location.coordinate))
         config.destination = destination
@@ -147,7 +211,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
             guard length > 0, !cues.isEmpty else { self.stop(); self.info = "No driving steps available."; return }
             self.turns = cues
             self.path = nodes
-            self.route = route
+            self.route = RiderRoute(route.polyline,route.expectedTravelTime,[])
             self.bike?.add("ev","In-app route ready")
             self.lastProgress = 0
             self.errors = 0
@@ -156,6 +220,34 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
                abs(here.timestamp.timeIntervalSinceNow) < 8 { self.follow(here) }
         }
     }
+    @MainActor private func accept(_ plan:NCRPath?,token:UUID) {
+        guard active,token==generation else { return }
+        routing=nil
+        guard let plan=plan,plan.points.count>1 else {
+            stop()
+            info="No local route. Check the pin or select Online driving for wider coverage."
+            return
+        }
+        var points=plan.points.map { MKMapPoint(CLLocationCoordinate2D(latitude:$0.lat,longitude:$0.lon)) }
+        var nodes=[RoadPoint]()
+        var along=0.0
+        for p in points {
+            if let prev=nodes.last { along+=prev.point.distance(to:p) }
+            nodes.append(RoadPoint(point:p,along:along))
+        }
+        guard along>0 else { stop(); info="Already near the destination."; return }
+        path=nodes
+        lastProgress=0
+        errors=0
+        turns=plan.turns.map { RoadTurn(at:nodes[$0.0].along,text:$0.1) }
+        let line=points.withUnsafeBufferPointer { MKPolyline(points:$0.baseAddress!,count:$0.count) }
+        route=RiderRoute(line,plan.seconds,plan.lights.map { nodes[$0] })
+        bike?.add("ev","On-device route ready · \(plan.lights.count) mapped signals")
+        info="Route ready · waiting for GPS"
+        if let fix=gps.location,fix.horizontalAccuracy>=0,fix.horizontalAccuracy<=40,
+           abs(fix.timestamp.timeIntervalSinceNow)<8 { follow(fix) }
+    }
+
     private func follow(_ location: CLLocation) {
         guard let route = route, let end = path.last, path.count > 1 else { return }
         let here = MKMapPoint(location.coordinate)
@@ -187,17 +279,40 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         let left = max(0, end.along-progress)
         if left < 22 && here.distance(to: end.point) < 30 { stop(); info = "Arrived"; bike?.sendNotice(.arrival); return }
         let next = turns.first { $0.at > progress + 4 } ?? RoadTurn(at: end.along, text: "Arrive at destination")
-        let cue = GuidanceFrame(instruction: next.text, metres: Int(max(0,next.at-progress).rounded()),
+        rider=location.coordinate
+        let previousLight=signal
+        signal=SignalAhead.next(route.signals.map { $0.along },progress:progress)
+        if traffic {
+            if Date()>trafficExpiry || progress>trafficLimit {
+                trafficText=""
+                trafficNotice=nil
+            }
+            ahead.check(path:path,progress:progress) { [weak self,weak route] text,notice in
+                guard let self=self,let route=route,self.route === route,self.traffic else { return }
+                self.trafficText=text ?? "No matching traffic estimate"
+                self.trafficNotice=notice
+                self.trafficExpiry=Date().addingTimeInterval(150)
+                self.trafficLimit=progress+700
+                if let notice=notice,self.spoken,(self.current?.metres ?? 0)>300 {
+                    self.voice.say("Traffic advisory ahead. "+notice,key:"traffic-"+notice)
+                }
+            }
+        }
+        var cue = GuidanceFrame(instruction: next.text, metres: Int(max(0,next.at-progress).rounded()),
                                 remaining: Int(left), minutes: Int(ceil(route.expectedTravelTime * left / end.along / 60)))
-        let changed = cue.instruction != current?.instruction
+        cue.signalMetres=signal?.metres
+        cue.trafficAlert=trafficNotice != nil
+        if spoken { voice.update(cue,turn:Int(next.at),light:signal) }
+        let changed = cue.instruction != current?.instruction || previousLight?.index != signal?.index ||
+            current?.trafficAlert != cue.trafficAlert || (cue.metres<=120 && (current?.metres ?? 0)>120)
         current = cue
-        info = "Driving route · estimated time"
+        info = offline ? "Delhi NCR · on-device estimate" : "Online driving · estimated time"
         expiry?.invalidate()
         expiry = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
             self?.invalidateCue()
             self?.info = "GPS delayed · guidance paused"
         }
-        if changed || Date().timeIntervalSince(lastSent) >= 5 {
+        if changed || Date().timeIntervalSince(lastSent) >= 2 {
             resend()
             lastSent = Date()
         }
@@ -205,9 +320,12 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
 }
 
 struct RouteMap: UIViewRepresentable {
-    let route: MKRoute
+    let route: RiderRoute
+    let traffic: Bool
+    let rider: CLLocationCoordinate2D?
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var shown: MKRoute?
+        var shown: RiderRoute?
+        var last: CLLocation?
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             let line = MKPolylineRenderer(overlay: overlay)
             line.strokeColor = UIColor(Color.batGold)
@@ -224,7 +342,24 @@ struct RouteMap: UIViewRepresentable {
         return map
     }
     func updateUIView(_ map: MKMapView, context: Context) {
-        guard context.coordinator.shown !== route else { return }
+        map.showsTraffic=traffic
+        if context.coordinator.shown === route {
+            if let rider=rider {
+                let position=CLLocation(latitude:rider.latitude,longitude:rider.longitude)
+                if position.distance(from:context.coordinator.last ?? position)>180 || context.coordinator.last==nil {
+                    context.coordinator.last=position
+                    map.setRegion(MKCoordinateRegion(center:rider,latitudinalMeters:2400,longitudinalMeters:2400),animated:false)
+                }
+            }
+            return
+        }
+        map.removeAnnotations(map.annotations.filter { $0 is MKPointAnnotation })
+        for stop in route.signals {
+            let pin=MKPointAnnotation()
+            pin.coordinate=stop.point.coordinate
+            pin.title="Mapped traffic signal"
+            map.addAnnotation(pin)
+        }
         context.coordinator.shown = route
         map.removeOverlays(map.overlays)
         map.addOverlay(route.polyline)
@@ -236,29 +371,71 @@ struct GuidancePanel: View {
     @EnvironmentObject var nav: RideNavigator
     @EnvironmentObject var ble: BikeBLE
     var body: some View {
-        Section("Driving guidance") {
-            if let cue = nav.current {
-                Text("\(cue.metres) m").font(.title.bold()).foregroundColor(.batGold)
-                Text(cue.instruction).font(.headline)
-                Text(String(format: "%.1f km remaining · about %d min",Double(cue.remaining)/1000, cue.minutes))
-            }
-            Text(nav.info).foregroundStyle(.secondary)
-            if let route = nav.route {
-                RouteMap(route: route).frame(height: 200)
-                DisclosureGroup("Route steps") {
-                    ForEach(nav.turns) { step in Text(step.text).font(.subheadline) }
+        Section {
+            ZStack(alignment:.bottomLeading) {
+                Color.black.frame(height:100).overlay(GeometryReader { g in Image("BatSignal").resizable().scaledToFill().frame(width:g.size.width,height:100).clipped() })
+                LinearGradient(colors:[.clear,.black.opacity(0.96)],startPoint:.top,endPoint:.bottom)
+                HStack {
+                    Text("R15  /  NAVIGATION").font(.system(.headline,design:.monospaced).bold())
+                    Spacer()
+                    Text(nav.offline ? "NCR" : "ONLINE").font(.caption.bold())
+                }.foregroundColor(.batGold).padding(14)
+            }.frame(height:100).listRowInsets(EdgeInsets()).clipped()
+            if let cue=nav.current {
+                HStack(spacing:14) {
+                    Image(systemName:cue.icon==4 ? "arrow.turn.up.left" : cue.icon==1 ? "arrow.turn.up.right" : cue.icon==36 ? "flag.checkered" : "location.north")
+                        .font(.largeTitle).foregroundColor(.batGold)
+                    VStack(alignment:.leading) {
+                        Text("\(cue.metres) m").font(.system(.largeTitle,design:.monospaced).bold()).foregroundColor(.batGold)
+                        Text(cue.instruction).font(.headline)
+                        Text(String(format:"%.1f km remaining · ~%d min",Double(cue.remaining)/1000,cue.minutes)).font(.caption)
+                    }
                 }
             }
-            Toggle("Send turns to TFT (beta)", isOn: $nav.tft)
+            if let signal=nav.signal {
+                Label("Signal ahead · \(signal.metres) m",systemImage:"light.beacon.max.fill")
+                    .font(.headline).foregroundColor(.batGold)
+                Text("Mapped location only. Live color and timing unavailable.").font(.caption).foregroundStyle(.secondary)
+            }
+            if nav.traffic && !nav.trafficText.isEmpty {
+                Label(nav.trafficText,systemImage:"car.fill").foregroundColor(.batGold)
+            }
+            Text(nav.info).foregroundStyle(.secondary)
+            if nav.active { Button("End guidance",role:.destructive) { nav.stop() } }
+        }
+        if let route=nav.route {
+            Section("Route") {
+                RouteMap(route:route,traffic:nav.traffic,rider:nav.rider).frame(height:260)
+                if nav.offline {
+                    Text("\(route.signals.count) mapped signals on this route · alerts within 1 km").font(.caption)
+                }
+                DisclosureGroup("Route steps") {
+                    ForEach(nav.turns) { step in Text(step.text).font(.subheadline) }
+                    Text("Arrive near destination").font(.subheadline)
+                }
+            }
+        }
+        Section("Ride settings") {
+            Picker("Routing",selection:$nav.offline) {
+                Text("Delhi NCR · offline").tag(true)
+                Text("Online driving").tag(false)
+            }.disabled(nav.active)
+            Toggle("Spoken guidance",isOn:$nav.spoken)
+            if nav.spoken { Button("Preview voice") { nav.previewVoice() } }
+            Toggle("Traffic ahead · online",isOn:$nav.traffic)
+            if nav.traffic {
+                Text("Uses Apple Maps traffic and advisories where available. Short route sections are sent to Apple for estimates.").font(.caption)
+            }
+            Toggle("Send turns to TFT", isOn: $nav.tft)
             if nav.tft { Text(ble.connected ? ble.guideStatus : "Waiting for bike").font(.caption) }
             if nav.tft && !nav.active {
                 Button("Test TFT navigation for 6 seconds") { ble.testGuidance() }
                     .disabled(!ble.connected || ble.telemetry.speed != 0)
-                Text("While parked, look for TEST ONLY in the bike’s navigation menu.").font(.caption)
             }
-            Text("Start a route here to send turns. GPS stays active with the screen locked until guidance ends. Verify TFT distance and arrows while parked. Follow road signs if instructions differ.")
+            Text(nav.offline ? "Offline routing is experimental. Coverage, restrictions and signals may be incomplete. Routes end at the nearest mapped road. Basemap tiles may need internet. Obey posted signs and signals." : "Driving directions may include motorcycle restrictions. Signal alerts require Delhi NCR offline routing.")
                 .font(.footnote).foregroundStyle(.secondary)
-            if nav.active { Button("End guidance", role: .destructive) { nav.stop() } }
+            Link("© OpenStreetMap contributors · ODbL",destination:URL(string:"https://www.openstreetmap.org/copyright")!)
+                .font(.caption)
         }
     }
 }

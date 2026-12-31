@@ -45,6 +45,8 @@ struct ContentView: View {
                         if let cue = nav.current {
                             card("Next turn","arrow.triangle.turn.up.right.diamond.fill",.navigation) {
                                 Text("\(cue.metres) m · \(cue.instruction)").font(.title3.bold())
+                                if let light=nav.signal { Text("Signal ahead · \(light.metres) m").foregroundColor(.batGold) }
+                                if nav.traffic && !nav.trafficText.isEmpty { Text(nav.trafficText).font(.caption) }
                             }
                         }
                         if ble.connected {

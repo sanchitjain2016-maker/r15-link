@@ -2,7 +2,7 @@ name: Build unsigned IPA
 
 on:
   push:
-    branches: [ main, master, r15link-v0.9.8 ]
+    branches: [ main, master, r15link-v0.9.9 ]
   workflow_dispatch:
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
       - name: Verify SCCU authentication and ride data
         run: |
           export TMPDIR="${RUNNER_TEMP}"
-          swiftc App/MapDestination.swift App/SessionJournal.swift App/GuidanceFrame.swift App/ConnectionRecovery.swift App/SccuAuthentication.swift App/RideTelemetry.swift Tests/SccuAuthentication/main.swift -o "$TMPDIR/r15-auth-test"
+          swiftc -O App/NCRRoads.swift App/MapDestination.swift App/SessionJournal.swift App/GuidanceFrame.swift App/ConnectionRecovery.swift App/SccuAuthentication.swift App/RideTelemetry.swift Tests/SccuAuthentication/main.swift -o "$TMPDIR/r15-auth-test"
           "$TMPDIR/r15-auth-test"
       - name: Install XcodeGen
         run: command -v xcodegen || brew install xcodegen

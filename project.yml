@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.9.8"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "0.9.9"
+    CURRENT_PROJECT_VERSION: "19"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     PRODUCT_BUNDLE_IDENTIFIER: com.sanchit.r15link
     GENERATE_INFOPLIST_FILE: NO
@@ -28,14 +28,21 @@ targets:
       base:
         OTHER_LDFLAGS: "$(inherited) -ObjC"
     sources:
-      - App
+      - path: App
+        excludes:
+          - DelhiNCR.bin
+          - DelhiNCR.json
+      - path: App/DelhiNCR.bin
+        buildPhase: resources
+      - path: App/DelhiNCR.json
+        buildPhase: resources
     info:
       path: App/Info.plist
       properties:
         UIUserInterfaceStyle: Dark
         CFBundleDisplayName: R15 Link
-        CFBundleShortVersionString: "0.9.8"
-        CFBundleVersion: "18"
+        CFBundleShortVersionString: "0.9.9"
+        CFBundleVersion: "19"
         LSApplicationQueriesSchemes: [spotify]
         CFBundleURLTypes:
           - CFBundleURLName: com.sanchit.r15link.spotify

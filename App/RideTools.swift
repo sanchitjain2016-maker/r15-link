@@ -276,7 +276,7 @@ struct NavigationToolsView: View {
                 }
             }
             Section("Destination") {
-                Text("Google Maps → Share → Copy link. Paste a place link below, check the destination, then tap Start route. R15 Link calculates its own driving route, which may differ from Google Maps.")
+                Text(nav.offline ? "Find a Delhi NCR place or enter coordinates. Short Google Maps links require internet." : "Search for a place or paste a Google Maps destination link.")
                     .font(.footnote).foregroundStyle(.secondary)
                 TextField("Place, coordinates or Google Maps link", text: $destination).submitLabel(.search).onSubmit(search)
                 Button(searching ? "Searching…" : "Find routes", action: search)
@@ -288,7 +288,9 @@ struct NavigationToolsView: View {
                         Button { nav.start(item) } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.name ?? "Destination")
-                            if let address = item.placemark.title {
+                            if nav.offline {
+                                Text(String(format:"%.5f, %.5f",item.placemark.coordinate.latitude,item.placemark.coordinate.longitude)).font(.caption).foregroundStyle(.secondary)
+                            } else if let address = item.placemark.title {
                                 Text(address).font(.caption).foregroundStyle(.secondary)
                             }
                             Text("Start route").font(.caption.bold()).foregroundColor(.batGold)
@@ -318,6 +320,7 @@ struct NavigationToolsView: View {
             }
         }
         .navigationTitle("Navigation")
+        .onChange(of: nav.offline) { _ in matches = []; searchStatus = "" }
         .onChange(of: destination) { _ in matches = []; searchStatus = "" }
         .onAppear { if !destination.isEmpty && matches.isEmpty { search() } }
     }
@@ -346,6 +349,22 @@ struct NavigationToolsView: View {
                 item.name = place
                 matches = [item]
                 searchStatus = "Confirm the coordinates before starting."
+                return
+            }
+            if nav.offline {
+                let term=place.lowercased()
+                let results=await Task.detached(priority:.userInitiated) {
+                    NCRRoads.places.filter { $0.name.lowercased().contains(term) }
+                        .sorted { $0.name.count < $1.name.count }.prefix(15)
+                }.value
+                guard query == destination.trimmingCharacters(in:.whitespacesAndNewlines) else { return }
+                matches=results.map { result in
+                    let coord=CLLocationCoordinate2D(latitude:result.point.lat,longitude:result.point.lon)
+                    let item=MKMapItem(placemark:MKPlacemark(coordinate:coord))
+                    item.name=result.name
+                    return item
+                }
+                if matches.isEmpty { searchStatus="No offline match. Try coordinates or switch to Online driving." }
                 return
             }
             let request = MKLocalSearch.Request()

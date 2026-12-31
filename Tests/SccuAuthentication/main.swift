@@ -186,3 +186,23 @@ do {
     precondition(MapDestination.point("91,0") == nil && MapDestination.point("28.61, 77.22")?.1 == 77.22)
     print("Google Maps destination parsing, redirect restrictions and recent logs passed.")
 }
+
+do {
+    let roads = NCRRoads(URL(fileURLWithPath:"App/DelhiNCR.bin"))!
+    let route = roads.route(NCRPoint(28.632968,77.220958), NCRPoint(28.613021,77.227666))!
+    precondition(route.points.count > 5 && route.seconds > 0 && !route.lights.isEmpty)
+    let data = try Data(contentsOf:URL(fileURLWithPath:"App/DelhiNCR.json"))
+    let places = try JSONDecoder().decode([NCRPlace].self,from:data)
+    precondition(places.count > 1000)
+    print("Delhi route \(route.points.count) nodes, \(route.lights.count) signals, \(places.count) places")
+    let signals: [Double] = [1100,2500]
+    precondition(SignalAhead.next(signals,progress:99) == nil)
+    precondition(SignalAhead.next(signals,progress:100)?.metres == 1000)
+    precondition(SignalAhead.next(signals,progress:1100) == nil)
+    precondition(SignalAhead.next(signals,progress:2000)?.index == 1)
+    var cue = GuidanceFrame(instruction:"Turn left onto Road",metres:500,remaining:950,minutes:3)
+    cue.signalMetres = 700
+    precondition(cue.displayText.contains("SIG 700m") && cue.icon == 4 && cue.data(0).count == 112)
+    let close = GuidanceFrame(instruction:"Turn left onto Road",metres:120,remaining:950,minutes:3,signalMetres:100,trafficAlert:true)
+    precondition(close.displayText == close.instruction)
+}

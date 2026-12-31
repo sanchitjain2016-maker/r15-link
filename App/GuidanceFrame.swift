@@ -6,6 +6,26 @@ struct GuidanceFrame: Equatable {
     let metres: Int
     let remaining: Int
     let minutes: Int
+    var signalMetres: Int? = nil
+    var trafficAlert = false
+    var displayText: String {
+        guard !instruction.isEmpty else { return "" }
+        let short: String
+        switch icon {
+        case 1: short = "Turn right"
+        case 4: short = "Turn left"
+        case 7: short = "Straight"
+        case 36: short = "Arrive"
+        default: short = instruction
+        }
+        if metres <= 120 { return instruction }
+        if let m = signalMetres, (1...1000).contains(m) {
+            let text = "\(short) | SIG \(m)m"
+            if text.utf16.count <= 29 { return text }
+        }
+        if trafficAlert && short.utf16.count <= 19 { return short + " | Traffic" }
+        return instruction
+    }
     static let stop = GuidanceFrame(instruction: "", metres: 0, remaining: 0, minutes: 0)
 
     var icon: UInt8 {
@@ -35,7 +55,7 @@ struct GuidanceFrame: Equatable {
         b += pair(total)
         b += [0,0,0,0, 5,0x94,8, playing ? 0xfd : 0xfc,0xff,0,0xfe,0x55,0x55,0x55,0x55, 5,0x95,61,0]
         var field = [UInt8]()
-        for char in instruction {
+        for char in displayText {
             let units = String(char).utf16
             if field.count + units.count * 2 > 58 { break }
             for u in units where u >= 32 { field += pair(u) }
