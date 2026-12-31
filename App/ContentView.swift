@@ -125,9 +125,9 @@ struct ContentView: View {
             .overlay(alignment: .top) {
                 HStack {
                     RiderPhoto()
-                    Text("R15 LINK").lineLimit(1).minimumScaleFactor(0.65)
+                    Text("R15 LINK").tracking(2).lineLimit(1).minimumScaleFactor(0.65)
                         .font(.system(.title2, design: .monospaced).weight(.black))
-                        .tracking(2)
+
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 12)
                     Button { activeTool = .live } label: {
