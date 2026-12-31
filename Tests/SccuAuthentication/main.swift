@@ -149,7 +149,7 @@ do {
     precondition(w.check(41) == 2)
     let turn = GuidanceFrame(instruction:"Turn left onto Main",metres:120,remaining:4200,minutes:12).data(15)
     precondition(turn.count == 112 && turn[5] == 16 && turn[6] == 4 && turn[7] == 4 && turn[8] == 176)
-    precondition(turn[18] == 196 && turn[20] == 42 && turn[110] == 15 && turn.reduce(UInt8(0), &+) == 0)
+    precondition(Array(turn[13...23]) == [5, 0x93, 8, 0, 196, 0, 42, 0, 0, 0, 0] && turn[110] == 15 && turn.reduce(UInt8(0), &+) == 0)
     precondition(GuidanceFrame.stop.data(0)[5] == 0)
     precondition(GuidanceFrame(instruction:"Turn right",metres:1,remaining:2,minutes:1).icon == 1)
     print("Session archive, privacy, snapshot, stalled link and TFT navigation checks passed.")

@@ -142,6 +142,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     @Published private(set) var routeWarning = ""
     private var routeChanges: [Date] = []
     private var lastBurst: [Date] = []
+    @Published var isolateBurst = UserDefaults.standard.bool(forKey: "r15.isolateBurst") {
+        didSet { UserDefaults.standard.set(isolateBurst, forKey: "r15.isolateBurst") }
+    }
+    var navigating = false
+    private var pausedForBurst = false
     private var volumeObserver: NSKeyValueObservation?
 
     override init() {
@@ -254,6 +259,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func start() {
+        pausedForBurst = false
         guard central.state == .poweredOn else {
             status = bluetoothStatus(central.state)
             add("er", status)
@@ -709,9 +715,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if c.state == .poweredOn {
             if let restored = bike {
                 waitForBike(restored)
-            } else if autoReconnect {
+            } else if autoReconnect && !pausedForBurst {
                 wantsConnection = true
-                if !waitForSavedBike() { start() }
+                if !waitForSavedBike() { start() } else { checkSavedBike() }
             }
         } else if c.state != .unknown {
             retry?.cancel()
@@ -990,6 +996,13 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
                 bikeVolumeSignal = lastBurst.count >= 3 ? "\(lastBurst.count) down signals in 2s at \(speed)" : "Down signal at \(speed), ignored"
                 readOutput(AVAudioSession.sharedInstance().outputVolume, source: "bike signal")
                 add("ev", "Bike 011D down signal ignored at \(speed), \(telemetryStream.audioContext()), Maps marked on: \(mapsTest)")
+            }
+            if telemetryStream.volumeDownEdges > priorEdges && lastBurst.count >= 3 && isolateBurst && !navigating {
+                pausedForBurst = true
+                add("ev", "Optional isolation: pausing app link after repeated volume-down signals")
+                stop()
+                status = "Bike link paused after repeated volume signals. Tap Connect bike to resume."
+                return
             }
             if sampledSpeed, let before = telemetry.speed, let after = sample.speed,
                before <= 100, after > 100 {

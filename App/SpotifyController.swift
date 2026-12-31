@@ -123,6 +123,15 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         if session.expirationDate <= Date().addingTimeInterval(30) {
             busy = true
             message = "Renewing Spotify access..."
+            loginLimit?.invalidate()
+            loginLimit = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
+                guard let self = self, self.busy else { return }
+                self.busy = false
+                self.manager = nil
+                self.restore()
+                self.report?("Spotify renewal timed out")
+                self.scheduleRetry()
+            }
             manager?.renewSession()
             return
         }

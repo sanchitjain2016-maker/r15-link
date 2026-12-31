@@ -46,6 +46,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         stop()
         destination = target
         active = true
+        bike?.navigating = true
         bike?.add("ev","In-app driving guidance requested")
         resume()
     }
@@ -80,6 +81,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         destination = nil
         route = nil
         active = false
+        bike?.navigating = false
         errors = 0
         lastProgress = 0
         lastQuery = .distantPast
