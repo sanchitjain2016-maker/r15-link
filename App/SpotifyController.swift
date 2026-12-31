@@ -10,6 +10,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     @Published var message = ""
     @Published private(set) var current: TFTTrack?
     private var connecting = false
+    private var lastFailure = ""
     private var refreshTimer: Timer?
     var report: ((String) -> Void)?
     private var lastUpdate: Date = .distantPast
@@ -193,6 +194,7 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
         connectLimit?.invalidate()
         delay = 3
         connected = true
+        lastFailure = ""
         report?("Spotify remote connected")
         message = ""
         appRemote.playerAPI?.delegate = self
@@ -229,7 +231,12 @@ final class SpotifyController: NSObject, ObservableObject, SPTSessionManagerDele
     func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) {
         guard appRemote === remote else { return }
         stopRemote()
-        report?("Spotify remote unavailable (\((error as NSError?)?.code ?? 0)). Retrying automatically.")
+        let failure = error as NSError?
+        let cause = failure?.userInfo[NSUnderlyingErrorKey] as? NSError
+        let detail = "Spotify remote unavailable (\(failure?.code ?? 0)\(cause.map { ", cause \($0.domain) \($0.code)" } ?? "")). Retrying automatically."
+        // The same failure every few seconds would bury the bike's events in the log.
+        if detail != lastFailure { report?(detail) }
+        lastFailure = detail
         message = "Waiting for Spotify playback on this iPhone. Retrying automatically."
         scheduleRetry()
     }

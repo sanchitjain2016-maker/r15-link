@@ -457,6 +457,13 @@ struct GuidancePanel: View {
                 }
             }
         }
+    }
+}
+
+struct RideSettings: View {
+    @EnvironmentObject var nav: RideNavigator
+    @EnvironmentObject var ble: BikeBLE
+    var body: some View {
         Section("Ride settings") {
             Picker("Routing",selection:$nav.offline) {
                 Text("Delhi NCR · offline").tag(true)

@@ -179,7 +179,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var lastPulse = Date.distantPast
     private var watch = LinkWatch()
     private var pendingStarted: Date?
-    private var restartUsed = false
+    private var stalls = 0
+    private var probe: Timer?
+    private var systemHeld = false
+    private var retired: CBCentralManager?
+    private static let restoreKey = "r15link.restoreIndex"
+    @Published private(set) var pairingBlocked = false
     private var nearbyTimeout: DispatchWorkItem?
     private var pendingGuide: GuidanceFrame?
     private var writingGuide = false
@@ -231,8 +236,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             storeRide(ride)
             add("ev", "Recovered a ride that was not closed")
         }
-        central = CBCentralManager(delegate: self, queue: nil,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: "r15link.central"])
+        central = makeCentral()
     }
 
     private func storeRide(_ ride: RideSummary) {
@@ -343,11 +347,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     private func requestConnection(_ p: CBPeripheral) {
         askingANCS = requestAlerts && !fallbackANCS && p.identifier == savedBikeID && !p.ancsAuthorized
-        var options: [String: Any] = askingANCS ? [CBConnectPeripheralOptionRequiresANCS: true] : [:]
-        if #available(iOS 17.0, *), autoReconnect, wantsConnection, p.identifier == savedBikeID {
-            options[CBConnectPeripheralOptionEnableAutoReconnect] = true
-        }
-        add("ev","Bluetooth request · saved=\(p.identifier == savedBikeID), state=\(p.state.rawValue), auto=\(autoReconnect)")
+        // A plain request already waits for ever. iOS auto-reconnect is left out: it never took over
+        // after ignition off, and it can hide the reason a paired bike is refused.
+        let options: [String: Any] = askingANCS ? [CBConnectPeripheralOptionRequiresANCS: true] : [:]
+        add("ev","Bluetooth request · saved=\(p.identifier == savedBikeID), state=\(p.state.rawValue), iPhone holds link=\(systemLink(p.identifier) != nil)")
         central.connect(p, options: options)
         if askingANCS { add("ev", "Requesting iOS notification sharing on saved bike") }
     }
@@ -362,7 +365,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         pausedForBurst = false
         fallbackANCS = false
         wantsConnection = true
-        restartUsed = false
+        stalls = 0
         attempts = 0
         recovery.reset()
         encryptionRecovery = .none
@@ -405,8 +408,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             central.stopScan()
         }
         guard !central.isScanning, nearbyTimeout == nil else { return }
-        if let active = central.retrieveConnectedPeripherals(withServices: [NUS]).first(where: { $0.identifier == p.identifier }),
-           p.state == .disconnected {
+        if let active = systemLink(p.identifier), p.state == .disconnected {
             add("ev","Attaching to existing system connection")
             bike = active
             active.delegate = self
@@ -425,6 +427,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         let end = DispatchWorkItem { [weak self] in
             guard let self = self, self.waitingForBike else { return }
             self.central.stopScan()
+            if !self.systemHeld {
+                // No bike in range. Earlier stalls say nothing about the next ignition.
+                self.stalls = 0
+                self.pairingBlocked = false
+            }
             self.status = "Waiting for bike ignition"
             self.add("ev", "Waiting for ignition with bike service scan and saved connection pending")
             if self.autoReconnect && self.wantsConnection && self.central.state == .poweredOn {
@@ -493,7 +500,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     func stop() {
         add("ev", "Stop requested")
-        restartUsed = false
+        pairingBlocked = false
+        stalls = 0
         encryptionRecovery = .none
         wantsConnection = false
         retry?.cancel()
@@ -539,6 +547,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         found.removeAll()
         status = "waiting for bike ignition"
         add("ev", "iOS reconnect pending for the saved bike")
+        central.registerForConnectionEvents(options: [.peripheralUUIDs: [p.identifier]])
+        startProbe()
         switch p.state {
         case .connected:
             discover(p)
@@ -568,31 +578,95 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
     }
 
+    // The bike is here but iOS has not handed over the link. Each stall tries something different.
     private func observeNearby(_ p: CBPeripheral) {
         guard nearbyTimeout == nil, autoReconnect else { return }
         let task = DispatchWorkItem { [weak self, weak p] in
             guard let self = self, let p = p, self.bike === p, self.waitingForBike,
                   self.autoReconnect, self.wantsConnection, self.central.state == .poweredOn else { return }
             if p.state == .connected { self.discover(p); return }
-            if self.restartUsed {
-                self.nearbyTimeout = nil
-                self.status = "Bike nearby · tap Retry saved bike"
-                self.add("er","Saved bike still pending after one retry")
+            self.stalls += 1
+            self.add("er", "Link stalled \(self.stalls)x. App link=\(p.state.rawValue), iPhone holds link=\(self.systemLink(p.identifier) != nil)")
+            if self.askingANCS { self.fallbackANCS = true }
+            if self.stalls == 2 {
+                self.rebuildCentral()
                 return
             }
-            self.restartUsed = true
-            self.add("ev", "Nearby saved connection stalled. Restarting discovery once")
-            if self.askingANCS { self.fallbackANCS = true }
+            self.pairingBlocked = self.stalls >= 3
             self.deadline?.cancel()
             self.clearLink()
             self.attempts = 1
-            self.scheduleSaved(p, delay: 1)
+            self.scheduleSaved(p, delay: self.pairingBlocked ? 6 : 1)
+            if self.pairingBlocked { self.status = "iPhone pairing is blocking the bike. Follow the steps below" }
         }
         nearbyTimeout = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (stalls == 0 ? 5 : 8), execute: task)
+    }
+
+    // The bike can be connected to the iPhone itself, for example for notification sharing, while
+    // this app has no link. The standard services find it even if the UART was never looked up.
+    private func systemLink(_ id: UUID) -> CBPeripheral? {
+        central.retrieveConnectedPeripherals(withServices: [NUS, CBUUID(string: "1800"), CBUUID(string: "1801"),
+                                                            CBUUID(string: "180A"), CBUUID(string: "180F")])
+            .first { $0.identifier == id }
+    }
+
+    // While waiting, notice an iPhone-level link even if the bike no longer advertises.
+    private func startProbe() {
+        probe?.invalidate()
+        systemHeld = false
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkSystemLink() }
+        RunLoop.main.add(timer, forMode: .common)
+        probe = timer
+    }
+    private func checkSystemLink() {
+        guard waitingForBike, let p = bike, central.state == .poweredOn else { return }
+        if p.state == .connected { discover(p); return }
+        let held = systemLink(p.identifier) != nil
+        if held != systemHeld {
+            systemHeld = held
+            add("ev", held ? "iPhone is connected to the bike, app link=\(p.state.rawValue)" : "iPhone-level bike link ended")
+            if held && p.state == .disconnected { requestConnection(p) }
+        }
+        if held { observeNearby(p) }
+    }
+
+    // A pending connection kept by iOS across launches can wedge its restore identity. Start clean.
+    private func rebuildCentral() {
+        guard let old = central else { return }
+        add("ev", "Restarting the app's Bluetooth session")
+        holdAwake()
+        retry?.cancel()
+        deadline?.cancel()
+        clearLink()
+        old.stopScan()
+        old.delegate = nil
+        retired = old
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.retired = nil }
+        let next = UserDefaults.standard.integer(forKey: Self.restoreKey) + 1
+        UserDefaults.standard.set(next, forKey: Self.restoreKey)
+        status = "Restarting Bluetooth link"
+        // centralManagerDidUpdateState then queues the saved bike again.
+        central = makeCentral()
+    }
+    private func makeCentral() -> CBCentralManager {
+        let n = UserDefaults.standard.integer(forKey: Self.restoreKey)
+        return CBCentralManager(delegate: self, queue: nil,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: n == 0 ? "r15link.central" : "r15link.central.\(n)"])
+    }
+
+    func centralManager(_ c: CBCentralManager, connectionEventDidOccur event: CBConnectionEvent, for p: CBPeripheral) {
+        guard p.identifier == savedBikeID else { return }
+        add("ev", event == .peerConnected ? "iOS event: bike connected to iPhone" : "iOS event: bike left iPhone")
+        guard event == .peerConnected, waitingForBike, let current = bike else { return }
+        if current.state == .disconnected { requestConnection(current) }
+        observeNearby(current)
     }
 
     private func discover(_ p: CBPeripheral) {
+        probe?.invalidate()
+        stalls = 0
+        pairingBlocked = false
         nearbyTimeout?.cancel()
         nearbyTimeout = nil
         pendingStarted = nil
@@ -621,6 +695,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func clearLink(keepPending: Bool = false) {
+        probe?.invalidate()
         nearbyTimeout?.cancel()
         nearbyTimeout = nil
         if connected && !batteryWasEnabled { UIDevice.current.isBatteryMonitoringEnabled = false }
@@ -825,7 +900,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             attempts = 0
             UserDefaults.standard.set(true, forKey: registrationKey)
             activeRide = ActiveRide()
-            restartUsed = false
+            stalls = 0
             routeWarning = ""
             lastVolumeDrop = "None observed this session"
             batteryWasEnabled = UIDevice.current.isBatteryMonitoringEnabled

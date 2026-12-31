@@ -207,12 +207,25 @@ struct ContentView: View {
                 Divider().frame(height:44)
                 stat("Odometer",number(odo,unit:"km"))
             }
+            if ble.pairingBlocked && !ble.connected {
+                VStack(alignment:.leading,spacing:8) {
+                    Text("The bike is here, but the saved iPhone pairing is not letting the app in").font(.subheadline.bold()).foregroundColor(accent)
+                    Text("1. Open Bluetooth settings and tap the (i) beside YCCU.\n2. If Share System Notifications is on, turn it off and return here. Wait 15 seconds.\n3. Still stuck? Tap Forget This Device and return. The app connects on its own. Tap Pair when asked.")
+                        .font(.footnote).fixedSize(horizontal:false,vertical:true)
+                    Button("Open Settings") {
+                        guard let bluetooth = URL(string:"App-prefs:Bluetooth") else { return }
+                        UIApplication.shared.open(bluetooth) { opened in
+                            if !opened, let app = URL(string:UIApplication.openSettingsURLString) { UIApplication.shared.open(app) }
+                        }
+                    }.buttonStyle(.bordered)
+                }
+            }
             if ble.needsSetup && !ble.connected {
                 Button { showConfig = true } label: { Label("Add bike ID and passkey",systemImage:"key.fill").font(.headline).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.bordered)
             }
             if !ble.connected {
                 Button { ble.retrySavedLink() } label: { Label(ble.hasSavedBike ? "Retry saved bike" : "Connect & Authenticate",systemImage:"bolt.fill").font(.headline).foregroundColor(.black).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.borderedProminent)
-                if ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
+                if !ble.pairingBlocked, ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
                     Text("Accept the iPhone pairing prompt while parked. If the saved pairing is rejected repeatedly, check the bike in Bluetooth Settings.").font(.footnote)
                 }
             }

@@ -306,6 +306,7 @@ struct NavigationToolsView: View {
     var body: some View {
         Form {
             GuidancePanel()
+            destinationSection
             if !places.isEmpty {
                 Section("Saved places") {
                     ForEach(places) { place in
@@ -315,35 +316,7 @@ struct NavigationToolsView: View {
                     Text("Swipe left on a place to delete it.").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Section("Destination") {
-                Text(nav.offline ? "Find a Delhi NCR place or enter coordinates. Short Google Maps links require internet." : "Search for a place or paste a Google Maps destination link.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                TextField("Place, coordinates or Google Maps link", text: $destination).submitLabel(.search).onSubmit(search)
-                Button(searching ? "Searching…" : "Find routes", action: search)
-                    .disabled(searching || destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if !searchStatus.isEmpty { Text(searchStatus).foregroundStyle(.secondary) }
-                ForEach(matches.indices, id: \.self) { index in
-                    let item = matches[index]
-                    HStack {
-                        Button { nav.start(item) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.name ?? "Destination")
-                            if nav.offline {
-                                Text(String(format:"%.5f, %.5f",item.placemark.coordinate.latitude,item.placemark.coordinate.longitude)).font(.caption).foregroundStyle(.secondary)
-                            } else if let address = item.placemark.title {
-                                Text(address).font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let away = away(item) { Text(away).font(.caption).foregroundStyle(.secondary) }
-                            Text("Start route").font(.caption.bold()).foregroundColor(.batGold)
-                        }
-                        }.buttonStyle(.borderless)
-                        Spacer()
-                        Button { toggleSaved(item) } label: {
-                            Image(systemName: isSaved(item) ? "bookmark.fill" : "bookmark")
-                        }.buttonStyle(.borderless).accessibilityLabel(isSaved(item) ? "Remove saved place" : "Save place")
-                    }
-                }
-            }
+            RideSettings()
             Section("Parked bike") {
                 Button("Save my parking spot", action: parking.save)
                 if let pin = parking.pin {
@@ -370,6 +343,40 @@ struct NavigationToolsView: View {
             importOldPlaces()
             nav.locateOnce()
             if !destination.isEmpty && matches.isEmpty { search() }
+        }
+    }
+
+    private var destinationSection: some View {
+        Section("Destination") {
+            Text(nav.offline ? "Find a Delhi NCR place or enter coordinates. Short Google Maps links require internet." : "Search for a place or paste a Google Maps destination link.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("The bike shows turns only from routes started here. Google Maps cannot send its turns to the bike.")
+                .font(.footnote).foregroundStyle(.secondary)
+            TextField("Place, coordinates or Google Maps link", text: $destination).submitLabel(.search).onSubmit(search)
+            Button(searching ? "Searching…" : "Find routes", action: search)
+                .disabled(searching || destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if !searchStatus.isEmpty { Text(searchStatus).foregroundStyle(.secondary) }
+            ForEach(matches.indices, id: \.self) { index in
+                let item = matches[index]
+                HStack {
+                    Button { nav.start(item) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name ?? "Destination")
+                        if nav.offline {
+                            Text(String(format:"%.5f, %.5f",item.placemark.coordinate.latitude,item.placemark.coordinate.longitude)).font(.caption).foregroundStyle(.secondary)
+                        } else if let address = item.placemark.title {
+                            Text(address).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let away = away(item) { Text(away).font(.caption).foregroundStyle(.secondary) }
+                        Text("Start route").font(.caption.bold()).foregroundColor(.batGold)
+                    }
+                    }.buttonStyle(.borderless)
+                    Spacer()
+                    Button { toggleSaved(item) } label: {
+                        Image(systemName: isSaved(item) ? "bookmark.fill" : "bookmark")
+                    }.buttonStyle(.borderless).accessibilityLabel(isSaved(item) ? "Remove saved place" : "Save place")
+                }
+            }
         }
     }
 
