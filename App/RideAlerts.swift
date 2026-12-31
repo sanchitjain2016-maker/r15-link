@@ -9,6 +9,8 @@ final class RideVoice {
         speaker.stopSpeaking(at:.immediate)
         announced.removeAll()
     }
+    // Stop talking but remember what was said, so a GPS blip does not repeat every prompt.
+    func hush() { speaker.stopSpeaking(at:.immediate) }
     func say(_ text:String,key:String,priority:Bool=false) {
         guard !announced.contains(key) else { return }
         if speaker.isSpeaking {

@@ -242,7 +242,8 @@ final class ParkingLocation: NSObject, ObservableObject, CLLocationManagerDelega
                                longitude: location.coordinate.longitude, savedAt: .now)
         pin = saved
         UserDefaults.standard.set(try? JSONEncoder().encode(saved), forKey: storageKey)
-        message = "Parking pin saved from this iPhone."
+        message = location.horizontalAccuracy <= 50 ? "Parking pin saved from this iPhone."
+            : "Pin saved, but GPS was only accurate to \(Int(location.horizontalAccuracy)) m. Save again outside for a better pin."
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -251,14 +252,51 @@ final class ParkingLocation: NSObject, ObservableObject, CLLocationManagerDelega
     }
 }
 
+// Coordinates are kept so a saved place opens the same spot, not another one with that name.
+struct SavedPlace: Codable, Identifiable {
+    var id: String { "\(name)|\(lat ?? 0)|\(lon ?? 0)" }
+    let name: String
+    var lat: Double?
+    var lon: Double?
+}
+
 struct NavigationToolsView: View {
     @EnvironmentObject var parking: ParkingLocation
     @EnvironmentObject var nav: RideNavigator
-    @AppStorage("ride.savedPlaces") private var savedData = Data()
+    @AppStorage("ride.savedPlaces") private var oldSaved = Data()
+    @AppStorage("ride.savedPlaces.v2") private var savedData = Data()
     @State var destination: String = ""
-    private var places: [String] { (try? JSONDecoder().decode([String].self, from: savedData)) ?? [] }
-    private func savePlace(_ name: String) {
-        savedData = (try? JSONEncoder().encode([name] + places.filter { $0 != name })) ?? savedData
+    @State private var showing = ""
+    private var places: [SavedPlace] { (try? JSONDecoder().decode([SavedPlace].self, from: savedData)) ?? [] }
+    private func store(_ list: [SavedPlace]) { savedData = (try? JSONEncoder().encode(list)) ?? savedData }
+    private func importOldPlaces() {
+        guard !oldSaved.isEmpty else { return }
+        let names = (try? JSONDecoder().decode([String].self, from: oldSaved)) ?? []
+        store(places + names.map { SavedPlace(name: $0) })
+        oldSaved = Data()
+    }
+    private func label(_ item: MKMapItem) -> String { item.name ?? item.placemark.title ?? destination }
+    private func isSaved(_ item: MKMapItem) -> Bool {
+        let c = item.placemark.coordinate
+        return places.contains { $0.lat == c.latitude && $0.lon == c.longitude }
+    }
+    private func toggleSaved(_ item: MKMapItem) {
+        let c = item.placemark.coordinate
+        let others = places.filter { !($0.lat == c.latitude && $0.lon == c.longitude) }
+        store(isSaved(item) ? others : [SavedPlace(name: label(item), lat: c.latitude, lon: c.longitude)] + others)
+    }
+    private func open(_ place: SavedPlace) {
+        guard let lat = place.lat, let lon = place.lon else { destination = place.name; search(); return }
+        let item = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)))
+        item.name = place.name
+        showing = place.name
+        destination = place.name
+        matches = [item]
+        searchStatus = "Saved place. Tap it to start."
+    }
+    private func away(_ item: MKMapItem) -> String? {
+        guard let here = nav.here, let there = item.placemark.location else { return nil }
+        return String(format: "%.1f km away", here.distance(from: there) / 1000)
     }
 
     @State private var matches: [MKMapItem] = []
@@ -270,9 +308,11 @@ struct NavigationToolsView: View {
             GuidancePanel()
             if !places.isEmpty {
                 Section("Saved places") {
-                    ForEach(places, id: \.self) { name in
-                        Button(name) { destination = name; search() }.disabled(searching)
+                    ForEach(places) { place in
+                        Button(place.name) { open(place) }.disabled(searching)
                     }
+                    .onDelete { rows in var list = places; list.remove(atOffsets: rows); store(list) }
+                    Text("Swipe left on a place to delete it.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section("Destination") {
@@ -293,13 +333,14 @@ struct NavigationToolsView: View {
                             } else if let address = item.placemark.title {
                                 Text(address).font(.caption).foregroundStyle(.secondary)
                             }
+                            if let away = away(item) { Text(away).font(.caption).foregroundStyle(.secondary) }
                             Text("Start route").font(.caption.bold()).foregroundColor(.batGold)
                         }
                         }.buttonStyle(.borderless)
                         Spacer()
-                        Button { savePlace(item.placemark.title ?? item.name ?? destination) } label: {
-                            Image(systemName: places.contains(item.placemark.title ?? item.name ?? destination) ? "bookmark.fill" : "bookmark")
-                        }.buttonStyle(.borderless).accessibilityLabel("Save place")
+                        Button { toggleSaved(item) } label: {
+                            Image(systemName: isSaved(item) ? "bookmark.fill" : "bookmark")
+                        }.buttonStyle(.borderless).accessibilityLabel(isSaved(item) ? "Remove saved place" : "Save place")
                     }
                 }
             }
@@ -321,8 +362,15 @@ struct NavigationToolsView: View {
         }
         .navigationTitle("Navigation")
         .onChange(of: nav.offline) { _ in matches = []; searchStatus = "" }
-        .onChange(of: destination) { _ in matches = []; searchStatus = "" }
-        .onAppear { if !destination.isEmpty && matches.isEmpty { search() } }
+        .onChange(of: destination) { text in
+            if text != showing { matches = []; searchStatus = "" }
+            showing = ""
+        }
+        .onAppear {
+            importOldPlaces()
+            nav.locateOnce()
+            if !destination.isEmpty && matches.isEmpty { search() }
+        }
     }
 
     private func search() {
@@ -352,10 +400,11 @@ struct NavigationToolsView: View {
                 return
             }
             if nav.offline {
-                let term=place.lowercased()
+                let term=place
+                let spot=nav.here?.coordinate ?? parking.pin?.coordinate
+                let near=spot.map { NCRPoint($0.latitude,$0.longitude) }
                 let results=await Task.detached(priority:.userInitiated) {
-                    NCRRoads.places.filter { $0.name.lowercased().contains(term) }
-                        .sorted { $0.name.count < $1.name.count }.prefix(15)
+                    NCRPlace.search(NCRRoads.places,term,near:near)
                 }.value
                 guard query == destination.trimmingCharacters(in:.whitespacesAndNewlines) else { return }
                 matches=results.map { result in
@@ -369,7 +418,7 @@ struct NavigationToolsView: View {
             }
             let request = MKLocalSearch.Request()
             request.naturalLanguageQuery = place
-            if let pin = parking.pin { request.region = MKCoordinateRegion(center: pin.coordinate, latitudinalMeters: 20000, longitudinalMeters: 20000) }
+            if let spot = nav.here?.coordinate ?? parking.pin?.coordinate { request.region = MKCoordinateRegion(center: spot, latitudinalMeters: 20000, longitudinalMeters: 20000) }
             do {
                 let result = try await MKLocalSearch(request: request).start().mapItems
                 guard query == destination.trimmingCharacters(in:.whitespacesAndNewlines) else { return }

@@ -1,8 +1,19 @@
 import SwiftUI
 
+final class LaunchDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // iOS relaunches the app without a screen when the bike comes back.
+        // The Bluetooth manager must exist by the end of this call to receive the link.
+        _ = BikeBLE.shared
+        return true
+    }
+}
+
 @main
 struct R15LinkApp: App {
-    @StateObject private var ble = BikeBLE()
+    @UIApplicationDelegateAdaptor(LaunchDelegate.self) private var launch
+    @StateObject private var ble = BikeBLE.shared
     @StateObject private var nav = RideNavigator()
     @StateObject private var spotify = SpotifyController()
     @Environment(\.scenePhase) private var phase

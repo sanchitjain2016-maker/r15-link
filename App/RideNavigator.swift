@@ -56,6 +56,21 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
     private var trafficLimit=0.0
     private var generation=UUID()
     private var routing:Task<Void,Never>?
+    private var hadRoute=false
+    private var failures=0
+    // Last position iOS knows, for sorting nearby places. Never asks for permission.
+    var here:CLLocation? { gps.location }
+    func locateOnce() {
+        guard !active, [.authorizedAlways,.authorizedWhenInUse].contains(gps.authorizationStatus) else { return }
+        gps.requestLocation()
+    }
+    // Keep the destination when a route cannot be made yet. Wait 12 s, then up to a minute.
+    private var retryGap:Double { min(60,12*pow(2,Double(max(0,failures-1)))) }
+    private func retryLater(_ why:String) {
+        failures+=1
+        info=why+" Trying again in about \(Int(retryGap)) s."
+        bike?.add("ev","Route attempt \(failures) failed, destination kept")
+    }
     @Published var rider: CLLocationCoordinate2D?
     private func clearTraffic() {
         ahead.stop()
@@ -80,6 +95,8 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         gps.activityType = .automotiveNavigation
         gps.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         gps.distanceFilter = kCLDistanceFilterNone
+        // Otherwise iOS can stop GPS at a long halt and not restart it.
+        gps.pausesLocationUpdatesAutomatically = false
     }
 
     func start(_ target: MKMapItem) {
@@ -126,12 +143,14 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         active = false
         bike?.navigating = false
         errors = 0
+        failures = 0
+        hadRoute = false
         lastProgress = 0
         lastQuery = .distantPast
         info = "Guidance ended"
     }
     private func invalidateCue() {
-        voice.reset()
+        voice.hush()
         expiry?.invalidate()
         signal=nil
         clearTraffic()
@@ -148,7 +167,8 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         } else { resume() }
     }
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        guard active else { return }
+        // "Location unknown" is temporary. iOS keeps trying, and the 12 s cue timer still applies.
+        guard active, (error as? CLError)?.code != .locationUnknown else { return }
         invalidateCue()
         info = "GPS unavailable. Waiting for a better signal."
     }
@@ -156,7 +176,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         guard active, let point = locations.last, point.horizontalAccuracy >= 0,
               point.horizontalAccuracy <= 40, abs(point.timestamp.timeIntervalSinceNow) < 8 else { return }
         if route == nil {
-            if request == nil && routing == nil && Date().timeIntervalSince(lastQuery) >= 12 { calculate(point) }
+            if request == nil && routing == nil && Date().timeIntervalSince(lastQuery) >= retryGap { calculate(point) }
             return
         }
         follow(point)
@@ -175,8 +195,9 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
             let c=destination.placemark.coordinate
             let b=NCRPoint(c.latitude,c.longitude)
             info="Finding a Delhi NCR route on this iPhone…"
+            let course:Double?=location.speed>2 && location.course>=0 ? location.course : nil
             routing=Task.detached(priority:.userInitiated) { [weak self] in
-                let plan=NCRRoads.shared?.route(a,b)
+                let plan=NCRRoads.shared?.plan(a,b,course:course) ?? .noPath
                 guard !Task.isCancelled else { return }
                 await self?.accept(plan,token:token)
             }
@@ -193,6 +214,8 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
             guard let self = self, let directions = directions, self.request === directions, self.active else { return }
             self.request = nil
             guard let route = result?.routes.first, route.polyline.pointCount > 1 else {
+                let none = (error as? MKError)?.code == .directionsNotFound
+                if self.hadRoute || !none { self.retryLater("No route yet. Check the network."); return }
                 self.stop()
                 self.info = "Route unavailable. Check coverage and network, then try again."
                 return
@@ -212,6 +235,8 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
             self.turns = cues
             self.path = nodes
             self.route = RiderRoute(route.polyline,route.expectedTravelTime,[])
+            self.hadRoute = true
+            self.failures = 0
             self.bike?.add("ev","In-app route ready")
             self.lastProgress = 0
             self.errors = 0
@@ -220,15 +245,30 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
                abs(here.timestamp.timeIntervalSinceNow) < 8 { self.follow(here) }
         }
     }
-    @MainActor private func accept(_ plan:NCRPath?,token:UUID) {
+    @MainActor private func accept(_ result:NCRPlan,token:UUID) {
         guard active,token==generation else { return }
         routing=nil
-        guard let plan=plan,plan.points.count>1 else {
+        let plan:NCRPath
+        switch result {
+        case .path(let path) where path.points.count>1: plan=path
+        case .arrived:
+            stop()
+            info="Already near the destination."
+            return
+        case .noStart:
+            retryLater("No mapped road beside you yet. Move towards a road.")
+            return
+        case .noGoal:
+            stop()
+            info="The destination is outside the Delhi NCR map or far from a road. Check the pin or select Online driving."
+            return
+        default:
+            if hadRoute { retryLater("No local route from here."); return }
             stop()
             info="No local route. Check the pin or select Online driving for wider coverage."
             return
         }
-        var points=plan.points.map { MKMapPoint(CLLocationCoordinate2D(latitude:$0.lat,longitude:$0.lon)) }
+        let points=plan.points.map { MKMapPoint(CLLocationCoordinate2D(latitude:$0.lat,longitude:$0.lon)) }
         var nodes=[RoadPoint]()
         var along=0.0
         for p in points {
@@ -242,6 +282,8 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
         turns=plan.turns.map { RoadTurn(at:nodes[$0.0].along,text:$0.1) }
         let line=points.withUnsafeBufferPointer { MKPolyline(points:$0.baseAddress!,count:$0.count) }
         route=RiderRoute(line,plan.seconds,plan.lights.map { nodes[$0] })
+        hadRoute=true
+        failures=0
         bike?.add("ev","On-device route ready · \(plan.lights.count) mapped signals")
         info="Route ready · waiting for GPS"
         if let fix=gps.location,fix.horizontalAccuracy>=0,fix.horizontalAccuracy<=40,

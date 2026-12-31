@@ -15,6 +15,18 @@ private struct SessionShare: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
+// Loads one file when opened. Reading inside the row would reload every log on each event.
+private struct SessionText: View {
+    let file: URL
+    @State private var text = "Loading…"
+    var body: some View {
+        ScrollView {
+            Text(text).font(.system(.caption,design:.monospaced)).textSelection(.enabled).padding()
+        }
+        .navigationTitle("Session details").navigationBarTitleDisplayMode(.inline)
+        .onAppear { text = (try? String(contentsOf: file, encoding: .utf8)) ?? "File unavailable" }
+    }
+}
 struct SessionList: View {
     @EnvironmentObject var ble: BikeBLE
     @State private var files = [URL]()
@@ -40,10 +52,7 @@ struct SessionList: View {
                     let active = file == ble.journal.current
                     HStack {
                         NavigationLink {
-                            ScrollView {
-                                Text((try? String(contentsOf: file, encoding: .utf8)) ?? "File unavailable")
-                                    .font(.system(.caption,design:.monospaced)).textSelection(.enabled).padding()
-                            }.navigationTitle("Session details").navigationBarTitleDisplayMode(.inline)
+                            SessionText(file: file)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(meta?.creationDate?.formatted(date: .abbreviated,time: .standard) ?? file.lastPathComponent).font(.headline)

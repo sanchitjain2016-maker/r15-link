@@ -13,6 +13,9 @@ struct ContentView: View {
     @EnvironmentObject var nav: RideNavigator
     @StateObject private var parking = ParkingLocation()
     @State private var raw = ""
+    @State private var bikeID = ""
+    @State private var bikeKey = ""
+    @State private var bikeNote = ""
     @State private var activeTool: Tool?
     @State private var showConfig = false
     @State private var expanded = false
@@ -204,6 +207,9 @@ struct ContentView: View {
                 Divider().frame(height:44)
                 stat("Odometer",number(odo,unit:"km"))
             }
+            if ble.needsSetup && !ble.connected {
+                Button { showConfig = true } label: { Label("Add bike ID and passkey",systemImage:"key.fill").font(.headline).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.bordered)
+            }
             if !ble.connected {
                 Button { ble.retrySavedLink() } label: { Label(ble.hasSavedBike ? "Retry saved bike" : "Connect & Authenticate",systemImage:"bolt.fill").font(.headline).foregroundColor(.black).frame(maxWidth:.infinity,minHeight:38) }.buttonStyle(.borderedProminent)
                 if ble.status.localizedCaseInsensitiveContains("pairing") || ble.status.localizedCaseInsensitiveContains("encryption") {
@@ -310,20 +316,29 @@ struct ContentView: View {
                 }
                 Section("Connection") {
                     Toggle("Auto-reconnect",isOn:$ble.autoReconnect)
-                    TextField("Bike ID",text:$ble.ccuId).textInputAutocapitalization(.characters).autocorrectionDisabled()
-                    SecureField("Six-digit passkey",text:$ble.passKey).keyboardType(.numberPad)
+                }
+                Section("Your bike") {
+                    TextField("Bike ID (14 characters)",text:$bikeID).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    SecureField("Six-digit passkey",text:$bikeKey).keyboardType(.numberPad)
+                    Button("Save bike details") { bikeNote = ble.saveCredentials(id:bikeID,key:bikeKey) }
+                        .disabled(bikeID.isEmpty || bikeKey.isEmpty)
+                    if !bikeNote.isEmpty { Text(bikeNote).font(.footnote) }
+                    Text("Stored only on this iPhone. The passkey is needed to register this phone with the bike, not for each reconnect.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Diagnostics") {
                     NavigationLink("Session logs") { SessionList().environmentObject(ble) }
                     Button("Copy recent events") { UIPasteboard.general.string = ble.diagnosticLog }
                     DisclosureGroup("Advanced tools") {
                         TextField("Raw hex",text:$raw).autocorrectionDisabled()
-                        Button("Send Hex") { ble.sendRaw(raw) }.disabled(!ble.connected)
+                        Button("Send Hex") { ble.sendRaw(raw) }.disabled(!ble.connected || ble.telemetry.speed != 0)
+                        Text("Works only while the bike is stationary.").font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("R15 Link \(version)").font(.caption)
                 }
             }.navigationTitle("Settings").toolbar { Button("Done") { showConfig = false } }
         }.navigationViewStyle(.stack).preferredColorScheme(.dark).tint(accent)
+            .onAppear { bikeID = ble.ccuId; bikeKey = ble.passKey; bikeNote = "" }
     }
     private var devicesList: some View {
         DisclosureGroup {

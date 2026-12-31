@@ -33,6 +33,9 @@ struct GuidanceFrame: Equatable {
         if words.isEmpty { return 255 }
         if words.hasPrefix("turn left ") || words == "turn left" { return 4 }
         if words.hasPrefix("turn right ") || words == "turn right" { return 1 }
+        // Reuse the two confirmed arrows. No other meter icon codes are assumed.
+        if words.hasPrefix("sharp left ") || words == "sharp left" { return 4 }
+        if words.hasPrefix("sharp right ") || words == "sharp right" { return 1 }
         if words.hasPrefix("continue straight") { return 7 }
         if words.hasPrefix("arrive at") { return 36 }
         return 255

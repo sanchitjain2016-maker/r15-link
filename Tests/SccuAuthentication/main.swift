@@ -206,3 +206,25 @@ do {
     let close = GuidanceFrame(instruction:"Turn left onto Road",metres:120,remaining:950,minutes:3,signalMetres:100,trafficAlert:true)
     precondition(close.displayText == close.instruction)
 }
+
+do {
+    // Every left or right prompt must sit at a real junction, and routes must join up.
+    let roads = NCRRoads(URL(fileURLWithPath:"App/DelhiNCR.bin"))!
+    let ghaziabad = NCRPoint(28.6692,77.4538), cp = NCRPoint(28.632968,77.220958)
+    guard case .path(let route) = roads.plan(ghaziabad,cp) else { preconditionFailure("no route") }
+    precondition(route.points.first!.distance(ghaziabad) <= 65 && route.points.last!.distance(cp) <= 400)
+    precondition(route.turns.allSatisfy { $0.0 > 0 && $0.0 < route.points.count-1 })
+    precondition(route.lights.allSatisfy { route.points.indices.contains($0) })
+    precondition(!route.turns.contains { $0.1 == "Sharp turn" })
+    guard case .arrived = roads.plan(cp,cp) else { preconditionFailure("arrival") }
+    guard case .noGoal = roads.plan(cp,NCRPoint(27.1,78.0)) else { preconditionFailure("coverage") }
+    guard case .noStart = roads.plan(NCRPoint(27.1,78.0),cp) else { preconditionFailure("start") }
+    precondition(GuidanceFrame(instruction:"Sharp left onto Road",metres:200,remaining:900,minutes:2).icon == 4)
+    precondition(GuidanceFrame(instruction:"Sharp right",metres:200,remaining:900,minutes:2).icon == 1)
+    let places = try JSONDecoder().decode([NCRPlace].self,from:Data(contentsOf:URL(fileURLWithPath:"App/DelhiNCR.json")))
+    let pumps = NCRPlace.search(places,"Petrol station",near:cp)
+    precondition(pumps.count == 15 && pumps.first!.point.distance(cp) <= pumps.last!.point.distance(cp))
+    precondition(NCRPlace.search(places,"rajiv chowk",near:ghaziabad).filter { $0.name == "Rajiv Chowk" }.count == 1)
+    precondition(SessionJournal.redact("connecting to YCCU_0123456789ABCD now") == "connecting to [bike] now")
+    print("Route endpoints, failure reasons, sharp turns, fuel search and redaction passed.")
+}

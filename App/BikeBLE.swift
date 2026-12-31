@@ -25,12 +25,34 @@ struct Found: Identifiable {
 }
 
 final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    // Created at launch, before any screen, so iOS can hand back the link after ending the app.
+    static let shared = BikeBLE()
     private enum EncryptionRecovery {
         case none, retryingSubscription, reconnecting
     }
 
-    @Published var ccuId: String = "0008040003FC92"
-    @Published var passKey: String = "447848"
+    @Published private(set) var ccuId = BikeCredentials.loadID()
+    @Published private(set) var passKey = BikeCredentials.loadKey()
+    // A registered phone reconnects without the passkey, exactly as before.
+    var needsSetup: Bool {
+        !BikeCredentials.validID(normalizedCCU) ||
+            (!UserDefaults.standard.bool(forKey: registrationKey) && !BikeCredentials.validKey(passKey))
+    }
+    func saveCredentials(id: String, key: String) -> String {
+        let id = BikeCredentials.clean(id), key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard BikeCredentials.validID(id) else { return "The bike ID is 14 characters, 0-9 and A-F." }
+        guard BikeCredentials.validKey(key) else { return "The passkey is six digits." }
+        guard BikeCredentials.save(id: id, key: key) else { return "Could not save. Unlock the iPhone and try again." }
+        let otherBike = id != normalizedCCU && !normalizedCCU.isEmpty
+        if otherBike {
+            stop()
+            UserDefaults.standard.removeObject(forKey: savedBikeKey)
+        }
+        ccuId = id
+        passKey = key
+        if !connected && !connecting { status = "Bike details saved. Tap Connect." }
+        return "Saved on this iPhone."
+    }
 
     var hasSavedBike: Bool { savedBikeID != nil }
     var connecting: Bool { !connected && (bike != nil || central.isScanning) }
@@ -102,6 +124,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
     }
     private let historyKey = "r15link.rideHistory"
+    private let openRideKey = "r15link.openRide"
+    private var rideSaved = Date.distantPast
 
     private var central: CBCentralManager!
     private var bike: CBPeripheral?
@@ -196,13 +220,47 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             journal.finish()
             if journal.failure == nil { UserDefaults.standard.set(true, forKey: "r15.import96") }
         }
-        add("ev", "R15 Link 0.9.8 launched")
+        add("ev", "R15 Link \(SessionJournal.version) launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
         }
+        // A ride still open here means iOS ended the app mid-ride. Keep what was recorded.
+        if let data = UserDefaults.standard.data(forKey: openRideKey),
+           let ride = try? JSONDecoder().decode(RideSummary.self, from: data) {
+            storeRide(ride)
+            add("ev", "Recovered a ride that was not closed")
+        }
         central = CBCentralManager(delegate: self, queue: nil,
             options: [CBCentralManagerOptionRestoreIdentifierKey: "r15link.central"])
+    }
+
+    private func storeRide(_ ride: RideSummary) {
+        rideHistory.insert(ride, at: 0)
+        rideHistory = Array(rideHistory.prefix(200))
+        if let data = try? JSONEncoder().encode(rideHistory) { UserDefaults.standard.set(data, forKey: historyKey) }
+        UserDefaults.standard.removeObject(forKey: openRideKey)
+    }
+
+    // A short retry timer never fires once iOS suspends the app. Hold it awake until the
+    // retry has run and a pending connection is back with iOS.
+    private var awake = UIBackgroundTaskIdentifier.invalid
+    private var awakeEnd: DispatchWorkItem?
+    private func holdAwake() {
+        awakeEnd?.cancel()
+        if awake == .invalid {
+            awake = UIApplication.shared.beginBackgroundTask(withName: "r15.reconnect") { [weak self] in self?.releaseAwake() }
+        }
+        let end = DispatchWorkItem { [weak self] in self?.releaseAwake() }
+        awakeEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: end)
+    }
+    private func releaseAwake() {
+        awakeEnd?.cancel()
+        guard awake != .invalid else { return }
+        let task = awake
+        awake = .invalid
+        UIApplication.shared.endBackgroundTask(task)
     }
 
     private func readOutput(_ value: Float, source: String) {
@@ -240,6 +298,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             pendingGuide = lastGuide
         }
         flushTrack()
+        if now.timeIntervalSince(rideSaved) >= 20, let ride = activeRide?.summary(),
+           let data = try? JSONEncoder().encode(ride) {
+            rideSaved = now
+            UserDefaults.standard.set(data, forKey: openRideKey)
+        }
         if Date().timeIntervalSince(lastPulse) >= 15 {
             lastPulse = Date()
             let ports = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
@@ -275,7 +338,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     var diagnosticLog: String {
-        (eventHistory + ["Session packets received: \(rxCount)"]).joined(separator: "\n")
+        (eventHistory.map(SessionJournal.redact) + ["Session packets received: \(rxCount)"]).joined(separator: "\n")
     }
 
     private func requestConnection(_ p: CBPeripheral) {
@@ -312,6 +375,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     private func scheduleSaved(_ p: CBPeripheral, delay: Double, userInitiated: Bool = false) {
         retry?.cancel()
+        holdAwake()
         status = "Retrying saved bike"
         let task = DispatchWorkItem { [weak self] in
             guard let self = self, self.bike == nil, self.wantsConnection,
@@ -388,6 +452,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             return
         }
         guard bike == nil, !central.isScanning else { return }
+        guard !needsSetup else {
+            status = "Add your bike ID and passkey in Settings"
+            return
+        }
         retry?.cancel()
         wantsConnection = true
         recovery.reset()
@@ -589,11 +657,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         writingTrack = false
         mediaStatus = "Bike disconnected"
         let current = bike
-        if let summary = activeRide?.summary() {
-            rideHistory.insert(summary, at: 0)
-            rideHistory = Array(rideHistory.prefix(200))
-            UserDefaults.standard.set(try? JSONEncoder().encode(rideHistory), forKey: historyKey)
-        }
+        if let summary = activeRide?.summary() { storeRide(summary) }
         if connected { postConnectionAlert(connected: false) }
         activeRide = nil
         telemetry = RideTelemetry()
@@ -630,6 +694,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
         status = "Retrying saved bike once"
         add("ev", status)
+        holdAwake()
         let task = DispatchWorkItem { [weak self] in
             guard let self = self, self.bike == nil, self.wantsConnection, self.autoReconnect,
                   self.central.state == .poweredOn, !self.central.isScanning else { return }
@@ -649,6 +714,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         lastFailure = reason
         status = reason
         guard retryable, autoReconnect, wantsConnection, central.state == .poweredOn else { return }
+        holdAwake()
         if attempts == 1, let id = savedBikeID,
            let saved = central.retrievePeripherals(withIdentifiers: [id]).first {
             scheduleSaved(saved, delay: 1.5)
@@ -710,12 +776,17 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         let phoneID = defaults.string(forKey: phoneIDKey)
             ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased()
         defaults.set(phoneID, forKey: phoneIDKey)
-        let key = passKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if passKey.isEmpty { passKey = BikeCredentials.loadKey() }
+        if register && !BikeCredentials.validKey(passKey) {
+            fail("Bike asked for registration. Add your passkey in Settings", retryable: false)
+            return
+        }
+        // Resuming sends zeros in place of the passkey, so any valid placeholder gives the same frame.
+        let key = BikeCredentials.validKey(passKey) ? passKey : "000000"
         guard let frame = SccuAuthentication.request(ccuId: normalizedCCU, passKey: key,
                                                      phoneID: phoneID, register: register,
                                                      counter: authCounter) else {
-            status = "check bike ID and six-digit passkey"
-            add("er", status)
+            fail("check bike ID and six-digit passkey", retryable: false)
             return
         }
         guard let p = bike, let c = rxChar, linkReadyAt != nil, p.state == .connected,
@@ -763,7 +834,11 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             lastPulse = .distantPast
             watch.received(ProcessInfo.processInfo.systemUptime)
             monitor?.invalidate()
-            monitor = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+            let pulse = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+            // Common modes keep the meter updated while a list is being scrolled.
+            RunLoop.main.add(pulse, forMode: .common)
+            monitor = pulse
+            rideSaved = Date()
             lastSeen = Date()
             UserDefaults.standard.set(lastSeen, forKey: "ride.seen")
             tick()
@@ -853,7 +928,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func sendRaw(_ s: String) {
-        guard let p = bike, let c = rxChar, connected, !waitingForAuth,
+        guard let p = bike, let c = rxChar, connected, !waitingForAuth, telemetry.speed == 0,
               pendingWrite.isEmpty, !writeInFlight else { return }
         pendingWrite = Data(hexToBytes(s))
         sendNextChunk(to: p, on: c)
@@ -1130,6 +1205,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             clearLink()
             status = "reconnecting once with the saved pairing"
             add("ev", status)
+            holdAwake()
             setDeadline(seconds: 2) { manager in
                 guard manager.central.state == .poweredOn, manager.wantsConnection,
                       manager.autoReconnect, manager.bike == nil else { return }

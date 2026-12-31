@@ -46,6 +46,7 @@ struct FuelLogView: View {
     @State private var odometer = ""
     @State private var litres = ""
     @State private var message = ""
+    @State private var date = Date()
 
     private var fills: [FuelFill] { (try? JSONDecoder().decode([FuelFill].self, from: stored)) ?? [] }
     private var efficiency: Double? {
@@ -66,6 +67,7 @@ struct FuelLogView: View {
             Section("Add a full fill") {
                 TextField("Odometer in km", text: $odometer).keyboardType(.decimalPad)
                 TextField("Litres added", text: $litres).keyboardType(.decimalPad)
+                DatePicker("Date", selection: $date, in: ...Date(), displayedComponents: .date)
                 Button("Save fill", action: save)
                 if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
             }
@@ -78,6 +80,13 @@ struct FuelLogView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                    .onDelete { rows in
+                        var list = fills
+                        list.remove(atOffsets: rows)
+                        if let data = try? JSONEncoder().encode(list) { stored = data }
+                    }
+                    Text("Wrong entry? Swipe left to delete it, then add it again with its own date.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -99,14 +108,25 @@ struct FuelLogView: View {
             message = "Enter a valid odometer reading and litres added."
             return
         }
-        if let latest = fills.first, distance <= latest.odometer {
-            message = "The odometer reading must be higher than the previous fill."
+        // Newest first by odometer. A corrected older fill goes back to its place.
+        let day = Calendar.current
+        if fills.contains(where: { $0.odometer == distance }) {
+            message = "There is already a fill at this odometer reading."
             return
         }
-        let rows = [FuelFill(date: .now, odometer: distance, litres: volume)] + fills
+        if fills.contains(where: { day.compare($0.date, to: date, toGranularity: .day) == .orderedAscending && $0.odometer > distance }) {
+            message = "An earlier fill has a higher odometer reading. Check the number, or delete the wrong entry below."
+            return
+        }
+        if fills.contains(where: { day.compare($0.date, to: date, toGranularity: .day) == .orderedDescending && $0.odometer < distance }) {
+            message = "A later fill has a lower odometer reading. Check the date and the number."
+            return
+        }
+        let rows = ([FuelFill(date: date, odometer: distance, litres: volume)] + fills).sorted { $0.odometer > $1.odometer }
         if let data = try? JSONEncoder().encode(rows) {
             stored = data
             litres = ""
+            date = Date()
             message = "Full fill saved."
         }
     }

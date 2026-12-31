@@ -2,6 +2,11 @@ import Foundation
 
 // One local journal for setup, its ride and the disconnect. No raw packets.
 final class SessionJournal {
+    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
+    private static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0" }
+    static func redact(_ text: String) -> String {
+        text.replacingOccurrences(of: "(?i)YCCU_[A-Z0-9]+|[0-9A-F]{8}-[0-9A-F-]{27}", with: "[bike]", options: .regularExpression)
+    }
     let folder: URL
     private(set) var current: URL?
     private(set) var failure: String?
@@ -24,12 +29,11 @@ final class SessionJournal {
                 try? dir.setResourceValues(values)
                 let name = stamp.replacingOccurrences(of: ":", with: "-")
                 let file = folder.appendingPathComponent("R15-\(name)-\(UUID().uuidString.prefix(6)).txt")
-                try Data("R15 Link 0.9.9 (19) | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
+                try Data("R15 Link \(Self.version) (\(Self.build)) | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
                 current = file
             }
             guard let file = current else { return }
-            let safe = message.replacingOccurrences(of: "(?i)YCCU_[A-Z0-9]+|[0-9A-F]{8}-[0-9A-F-]{27}", with: "[bike]", options: .regularExpression)
-                .replacingOccurrences(of: "\n", with: " ")
+            let safe = Self.redact(message).replacingOccurrences(of: "\n", with: " ")
             let handle = try FileHandle(forWritingTo: file)
             defer { try? handle.close() }
             try handle.seekToEnd()
