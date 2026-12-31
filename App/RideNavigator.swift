@@ -148,6 +148,7 @@ final class RideNavigator: NSObject, ObservableObject, CLLocationManagerDelegate
             self.turns = cues
             self.path = nodes
             self.route = route
+            self.bike?.add("ev","In-app route ready")
             self.lastProgress = 0
             self.errors = 0
             self.info = "Route ready · waiting for GPS"
@@ -250,6 +251,11 @@ struct GuidancePanel: View {
             }
             Toggle("Send turns to TFT (beta)", isOn: $nav.tft)
             if nav.tft { Text(ble.connected ? ble.guideStatus : "Waiting for bike").font(.caption) }
+            if nav.tft && !nav.active {
+                Button("Test TFT navigation for 6 seconds") { ble.testGuidance() }
+                    .disabled(!ble.connected || ble.telemetry.speed != 0)
+                Text("While parked, look for TEST ONLY in the bike’s navigation menu.").font(.caption)
+            }
             Text("Start a route here to send turns. GPS stays active with the screen locked until guidance ends. Verify TFT distance and arrows while parked. Follow road signs if instructions differ.")
                 .font(.footnote).foregroundStyle(.secondary)
             if nav.active { Button("End guidance", role: .destructive) { nav.stop() } }

@@ -157,6 +157,10 @@ do {
     precondition(old.contains("test 0 ") && old.contains("test 325 ") && !old.contains("AB1234"))
     precondition(old.contains("ER end") && !snapshot.contains("ER end") && !old.contains("new attempt"))
     precondition(SessionJournal(folder:temp).files().count == 2)
+    let bundle = try store.recentSnapshot()
+    defer { try? FileManager.default.removeItem(at:bundle) }
+    let recent = try String(contentsOf:bundle,encoding:.utf8)
+    precondition(recent.contains("test 325") && recent.contains("new attempt") && !recent.contains("AB1234"))
     var w = LinkWatch()
     w.received(0)
     precondition(w.check(11) == 1)
@@ -170,4 +174,15 @@ do {
     precondition(GuidanceFrame.stop.data(0)[5] == 0)
     precondition(GuidanceFrame(instruction:"Turn right",metres:1,remaining:2,minutes:1).icon == 1)
     print("Session archive, privacy, snapshot, stalled link and TFT navigation checks passed.")
+}
+
+do {
+    func pin(_ link:String) -> String? { MapDestination.extract(URL(string:link)!) }
+    precondition(pin("https://www.google.com/maps/dir/?api=1&destination=New+Delhi") == "New Delhi")
+    precondition(pin("https://www.google.co.in/maps/dir//India+Gate/@1,2,10z/data=x") == "India Gate")
+    precondition(pin("https://www.google.com/maps/place/Gate/@1,2,10z/data=!3d28.61!4d77.22") == "28.61,77.22")
+    precondition(pin("https://www.google.com/maps/@1,2,10z") == nil)
+    precondition(pin("https://www.google.com.invalid/maps/place/Gate") == nil)
+    precondition(MapDestination.point("91,0") == nil && MapDestination.point("28.61, 77.22")?.1 == 77.22)
+    print("Google Maps destination parsing, redirect restrictions and recent logs passed.")
 }

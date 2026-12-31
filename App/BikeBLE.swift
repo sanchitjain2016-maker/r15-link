@@ -40,6 +40,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
         didSet {
             UserDefaults.standard.set(autoReconnect, forKey: "r15.auto")
+            if autoReconnect && !oldValue && !connected && central.state == .poweredOn {
+                retrySavedLink()
+            }
             if !autoReconnect {
                 retry?.cancel()
                 if waitingForBike {
@@ -193,7 +196,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             journal.finish()
             if journal.failure == nil { UserDefaults.standard.set(true, forKey: "r15.import96") }
         }
-        add("ev", "R15 Link 0.9.7 launched")
+        add("ev", "R15 Link 0.9.8 launched")
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let rides = try? JSONDecoder().decode([RideSummary].self, from: data) {
             rideHistory = rides
@@ -221,7 +224,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             fail("TFT write stalled for 10 seconds", retryable: autoReconnect)
             return
         }
-        if now >= guideExpires && lastGuide != .stop {
+        if (now >= guideExpires || (testRunning && (telemetry.speed != 0 || navigating))) && lastGuide != .stop {
+            testRunning = false
+            add("ev","Expired TFT cue cleared")
             lastGuide = .stop
             pendingGuide = .stop
         }
@@ -274,10 +279,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func requestConnection(_ p: CBPeripheral) {
-        // Use one reconnect owner. Do not leave an iOS auto-reconnect running
-        // underneath the saved-device watchdog and explicit manual retries.
         askingANCS = requestAlerts && !fallbackANCS && p.identifier == savedBikeID && !p.ancsAuthorized
-        let options: [String: Any] = askingANCS ? [CBConnectPeripheralOptionRequiresANCS: true] : [:]
+        var options: [String: Any] = askingANCS ? [CBConnectPeripheralOptionRequiresANCS: true] : [:]
+        if #available(iOS 17.0, *), autoReconnect, wantsConnection, p.identifier == savedBikeID {
+            options[CBConnectPeripheralOptionEnableAutoReconnect] = true
+        }
+        add("ev","Bluetooth request · saved=\(p.identifier == savedBikeID), state=\(p.state.rawValue), auto=\(autoReconnect)")
         central.connect(p, options: options)
         if askingANCS { add("ev", "Requesting iOS notification sharing on saved bike") }
     }
@@ -316,21 +323,50 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
+    func prepareBackgroundScan() {
+        guard autoReconnect, waitingForBike, wantsConnection, central.state == .poweredOn,
+              nearbyTimeout == nil, !filteredScan else { return }
+        scanEnd?.cancel()
+        central.stopScan()
+        filteredScan = true
+        central.scanForPeripherals(withServices: [NUS], options: nil)
+        add("ev", "Background scan armed for saved bike service")
+    }
+
+    private var filteredScan = false
     func checkSavedBike() {
         guard waitingForBike, wantsConnection, let p = bike, central.state == .poweredOn else { return }
         if p.state == .connected { discover(p); return }
+        if central.isScanning && filteredScan && UIApplication.shared.applicationState == .active {
+            central.stopScan()
+        }
+        guard !central.isScanning, nearbyTimeout == nil else { return }
+        if let active = central.retrieveConnectedPeripherals(withServices: [NUS]).first(where: { $0.identifier == p.identifier }),
+           p.state == .disconnected {
+            add("ev","Attaching to existing system connection")
+            bike = active
+            active.delegate = self
+            requestConnection(active)
+            observeNearby(active)
+            return
+        }
         if p.state == .disconnected, let start = pendingStarted, Date().timeIntervalSince(start) > 1 {
             requestConnection(p)
         }
-        guard !central.isScanning else { return }
+        filteredScan = UIApplication.shared.applicationState == .background
         status = "Looking for the saved bike nearby"
         add("ev", "Checking for fresh bike advertisements while reconnect remains pending")
-        central.scanForPeripherals(withServices: nil, options: nil)
+        central.scanForPeripherals(withServices: filteredScan ? [NUS] : nil, options: nil)
+        if filteredScan { return }
         let end = DispatchWorkItem { [weak self] in
             guard let self = self, self.waitingForBike else { return }
             self.central.stopScan()
             self.status = "Waiting for bike ignition"
-            self.add("ev", "Nearby check ended. Saved connection still pending")
+            self.add("ev", "Waiting for ignition with bike service scan and saved connection pending")
+            if self.autoReconnect && self.wantsConnection && self.central.state == .poweredOn {
+                self.filteredScan = true
+                self.central.scanForPeripherals(withServices: [NUS], options: nil)
+            }
         }
         scanEnd = end
         DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: end)
@@ -528,6 +564,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         phoneDue = false
         lastGuide = .stop
         guideExpires = .distantPast
+        testRunning = false
         pendingNotice = nil
         alertUntil = .distantPast
         writingNotice = false
@@ -753,8 +790,21 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         flushTrack()
     }
 
+    private var testRunning = false
+    func testGuidance() {
+        guard connected, !navigating, telemetry.speed == 0 else { return }
+        sendGuide(GuidanceFrame(instruction: "TEST ONLY", metres: 0, remaining: 0, minutes: 0))
+        testRunning = true
+        guideExpires = Date().addingTimeInterval(6)
+        add("ev","Stationary TFT guidance test requested")
+    }
+
     func sendGuide(_ guide: GuidanceFrame) {
         guard connected else { guideStatus = "Waiting for bike"; return }
+        testRunning = false
+        if guide != lastGuide && (guide.instruction != lastGuide.instruction) {
+            add("ev",guide == .stop ? "TFT guidance cleared" : "TFT guidance queued · icon \(guide.icon)")
+        }
         lastGuide = guide
         guideExpires = Date().addingTimeInterval(12)
         pendingGuide = guide
@@ -838,7 +888,8 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             }
             if writingGuide {
                 writingGuide = false
-                let state = lastGuide == .stop ? "Waiting for route" : "Turn written · display unconfirmed"
+                let state = lastGuide == .stop ? "Waiting for route" : testRunning ? "Test written · check TFT" : "Turn written · display unconfirmed"
+                if guideStatus != state { add("ev",state) }
                 if guideStatus != state { guideStatus = state }
             }
             if writingTrack {
@@ -868,9 +919,12 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         status = bluetoothStatus(c.state)
         add(c.state == .poweredOn ? "ev" : "er", status)
         if c.state == .poweredOn {
-            if let restored = bike {
+            if let restored = bike, autoReconnect && !pausedForBurst {
                 waitForBike(restored)
                 checkSavedBike()
+            } else if bike != nil {
+                wantsConnection = false
+                clearLink()
             } else if autoReconnect && !pausedForBurst {
                 wantsConnection = true
                 if !waitForSavedBike() { start() } else { checkSavedBike() }
@@ -892,6 +946,10 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             scanEnd?.cancel()
             c.stopScan()
             if p.identifier == saved.identifier {
+                if saved !== p {
+                    bike = p
+                    p.delegate = self
+                }
                 add("ev", "Saved bike advertising nearby")
                 if p.state == .connected { discover(p) }
                 else if p.state == .disconnected { requestConnection(p) }
@@ -971,6 +1029,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             add("ev", "Coalescing immediate disconnect while reconnect is pending")
             setDeadline(seconds: 1.6) { manager in
                 guard manager.waitingForBike, manager.bike === p, manager.wantsConnection else { return }
+                if p.state == .disconnected && manager.central.isScanning { manager.requestConnection(p) }
                 manager.checkSavedBike()
             }
             return
@@ -978,7 +1037,7 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         let duration = linkOpenedAt.map { Int(Date().timeIntervalSince($0) * 1000) }
         let reason = "Bluetooth disconnected" + (duration.map { " after \($0) ms" } ?? "") + connectionError(error)
         let transportWasReady = linkReadyAt != nil
-        if transportWasReady, error == nil || (duration ?? 0) >= 15_000,
+        if transportWasReady,
            autoReconnect, wantsConnection, central.state == .poweredOn, p.identifier == savedBikeID {
             add("er", reason)
             clearLink()
@@ -986,14 +1045,9 @@ final class BikeBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             lastFailure = nil
             retry?.cancel()
             status = "Waiting for bike"
-            let restart = DispatchWorkItem { [weak self] in
-                guard let self = self, self.bike == nil, self.wantsConnection, self.autoReconnect,
-                      self.central.state == .poweredOn else { return }
-                self.waitForBike(p)
-                self.checkSavedBike()
-            }
-            retry = restart
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: restart)
+            // A delayed timer may never run once iOS suspends us after ignition off.
+            waitForBike(p)
+            checkSavedBike()
             return
         }
         if attempts == 0 { attempts = 1 }

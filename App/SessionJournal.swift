@@ -24,7 +24,7 @@ final class SessionJournal {
                 try? dir.setResourceValues(values)
                 let name = stamp.replacingOccurrences(of: ":", with: "-")
                 let file = folder.appendingPathComponent("R15-\(name)-\(UUID().uuidString.prefix(6)).txt")
-                try Data("R15 Link 0.9.7 (17) | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
+                try Data("R15 Link 0.9.8 (18) | UTC | \(stamp)\n".utf8).write(to: file, options: .atomic)
                 current = file
             }
             guard let file = current else { return }
@@ -41,6 +41,28 @@ final class SessionJournal {
     func files() -> [URL] {
         let list = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         return list.filter { $0.pathExtension == "txt" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+    func recentSnapshot() throws -> URL {
+        let recent = files().prefix(5)
+        guard !recent.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        let target = FileManager.default.temporaryDirectory
+            .appendingPathComponent("R15-recent-\(UUID().uuidString.prefix(8)).txt")
+        var data = Data()
+        for file in recent.reversed() {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let size = try handle.seekToEnd()
+            if size > 512_000 {
+                try handle.seek(toOffset: 0)
+                data.append(try handle.read(upToCount: 64000) ?? Data())
+                data.append(Data("\n[Middle of long session omitted]\n".utf8))
+            }
+            try handle.seek(toOffset: size > 512_000 ? size - 448_000 : 0)
+            data.append(try handle.read(upToCount: 512_000) ?? Data())
+            data.append(Data("\n".utf8))
+        }
+        try Data(String(decoding: data, as: UTF8.self).utf8).write(to: target, options: .atomic)
+        return target
     }
     func snapshot(_ file: URL) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

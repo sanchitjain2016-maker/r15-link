@@ -276,7 +276,9 @@ struct NavigationToolsView: View {
                 }
             }
             Section("Destination") {
-                TextField("Destination", text: $destination).submitLabel(.search).onSubmit(search)
+                Text("Google Maps → Share → Copy link. Paste a place link below, check the destination, then tap Start route. R15 Link calculates its own driving route, which may differ from Google Maps.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                TextField("Place, coordinates or Google Maps link", text: $destination).submitLabel(.search).onSubmit(search)
                 Button(searching ? "Searching…" : "Find routes", action: search)
                     .disabled(searching || destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if !searchStatus.isEmpty { Text(searchStatus).foregroundStyle(.secondary) }
@@ -316,6 +318,7 @@ struct NavigationToolsView: View {
             }
         }
         .navigationTitle("Navigation")
+        .onChange(of: destination) { _ in matches = []; searchStatus = "" }
         .onAppear { if !destination.isEmpty && matches.isEmpty { search() } }
     }
 
@@ -325,13 +328,33 @@ struct NavigationToolsView: View {
         searching = true
         searchStatus = ""
         matches = []
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = query
-        if let pin = parking.pin { request.region = MKCoordinateRegion(center: pin.coordinate, latitudinalMeters: 20000, longitudinalMeters: 20000) }
         Task { @MainActor in
             defer { searching = false }
+            var place = query
+            if let range = query.range(of:"https://",options:.caseInsensitive) {
+                guard let fragment = query[range.lowerBound...].split(whereSeparator: { $0.isWhitespace }).first,
+                      let link = URL(string:String(fragment)),
+                      let resolved = try? await GooglePinResolver().resolve(link), !resolved.isEmpty else {
+                    searchStatus = "Couldn’t read that link. Paste the destination name or coordinates."
+                    return
+                }
+                place = resolved
+            }
+            guard query == destination.trimmingCharacters(in:.whitespacesAndNewlines) else { return }
+            if let (lat,lon) = MapDestination.point(place) {
+                let item = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude:lat,longitude:lon)))
+                item.name = place
+                matches = [item]
+                searchStatus = "Confirm the coordinates before starting."
+                return
+            }
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = place
+            if let pin = parking.pin { request.region = MKCoordinateRegion(center: pin.coordinate, latitudinalMeters: 20000, longitudinalMeters: 20000) }
             do {
-                matches = try await MKLocalSearch(request: request).start().mapItems
+                let result = try await MKLocalSearch(request: request).start().mapItems
+                guard query == destination.trimmingCharacters(in:.whitespacesAndNewlines) else { return }
+                matches = result
                 if matches.isEmpty { searchStatus = "No matching destinations." }
             } catch {
                 searchStatus = "Apple Maps search is unavailable. Try again or refine the destination."

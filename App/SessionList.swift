@@ -28,6 +28,10 @@ struct SessionList: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 if let error = ble.journal.failure { Text(error).foregroundColor(.red) }
                 if !problem.isEmpty { Text(problem).foregroundColor(.red) }
+                Button("Share last 5 sessions") {
+                    do { share = SharedSession(id: try ble.journal.recentSnapshot()) }
+                    catch { problem = "Could not prepare recent logs." }
+                }.disabled(files.isEmpty)
                 Button("Mark an issue now") { ble.add("ev","Rider marked an issue"); reload() }
             }
             Section("Sessions on this phone") {
